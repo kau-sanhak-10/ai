@@ -635,11 +635,23 @@ def build_workflow(
                     "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
                 )
             elif target == "symptom":
-                content = (
-                    "어디에서 물이 새는지 등 누수 증상을 알려주실 수 있을까요?"
-                    if state["workCategory"].value == "LEAK"
-                    else "난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?"
-                )
+                # 최초 질문을 제외한 횟수이므로 0부터 첫 보완 문구를 사용한다.
+                followup_count = state["request"].askCounts.get("symptom", -1)
+                if followup_count == 0:
+                    content = (
+                        "정확한 고장 원인은 몰라도 괜찮아요. 평소와 달라서 불편했던 점이 있었나요?"
+                    )
+                elif followup_count >= 1:
+                    content = (
+                        "처음 고장이라고 느끼셨을 때 어떤 상황이었나요? "
+                        "기억나는 내용 한 가지만 말씀해주세요."
+                    )
+                else:
+                    content = (
+                        "어디에서 물이 새는지 등 누수 증상을 알려주실 수 있을까요?"
+                        if state["workCategory"].value == "LEAK"
+                        else "난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?"
+                    )
             elif target:
                 content = f"{labels.get(target, target)}을(를) 확인해 주실 수 있을까요?"
             else:
@@ -653,6 +665,11 @@ def build_workflow(
                 content = (
                     "가스 누출이 의심돼요. 상담 답변이나 방문을 기다리지 말고, "
                     "안전한 곳에서 119 또는 가스 공급업체에 연락해 주세요."
+                )
+            elif action.ruleReason == "LOW_CONFIDENCE" and target == "symptom":
+                content = (
+                    "지금은 증상을 확인하기 어려워 사장님 확인이 필요해요. "
+                    "남겨주신 내용을 바탕으로 상담을 이어가 주세요."
                 )
             else:
                 content = "사장님 확인이 필요한 내용입니다. 화면의 상담 연결 절차로 진행해 주세요."

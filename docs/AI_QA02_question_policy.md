@@ -103,3 +103,39 @@ docs/AI02_conversation.md
 docs/photo_intake.md
 docs/AI_QA02_question_policy.md
 ```
+
+## 증상 보완 질문 문구 개선 (2026-11-29)
+
+기능 C-07과 API 6.2의 항목별 보완 횟수 계약을 유지하면서, 같은 증상 질문을 반복하는 문구를
+단계별로 구분했다. 모델 호출을 추가하지 않고 `generate_reply`에서 `askCounts.symptom`으로 선택한다.
+
+| 조건 | 고객 답변 문구 |
+| --- | --- |
+| 최초 질문: `symptom` 키 생략 | 난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요? |
+| 보완 1회: `symptom=0` | 정확한 고장 원인은 몰라도 괜찮아요. 평소와 달라서 불편했던 점이 있었나요? |
+| 보완 2회: `symptom=1` | 처음 고장이라고 느끼셨을 때 어떤 상황이었나요? 기억나는 내용 한 가지만 말씀해주세요. |
+| 증상 미해결 이관: `LOW_CONFIDENCE`이고 질문 대상이 `symptom` | 지금은 증상을 확인하기 어려워 사장님 확인이 필요해요. 남겨주신 내용을 바탕으로 상담을 이어가 주세요. |
+
+- 최초 질문 + 보완 최대 2회, 먼저 확인되면 진행하는 정책과 `nextAction`·`ruleReason`·대상 항목은 유지한다.
+- 누수 작업의 최초 증상 질문은 기존 누수 전용 안내를 유지한다.
+- 자동 예약 OFF·작업 유형 미확인·다른 필수정보 미해결·안전·직접 상담 등 다른 사유의 이관 문구는 유지한다.
+- API 필드·타입, 모델 프롬프트, 규칙 파일과 사진 안내 정책은 변경하지 않았다.
+- 모의 Spring의 저장 횟수로 최초 → 보완 1회 → 보완 2회 → 이관의 정확한 문구를 검증하고,
+  다른 항목의 횟수·이관 사유와 안전·직접 상담 우선 처리가 문구 선택에 섞이지 않는지 검사한다.
+
+변경 파일은 `app/intake/graph.py`, `tests/test_ai_qa02_question_policy.py`, 이 문서다.
+로컬 검증과 실제 Dev 배포·대화 검증은 구분하며, Dev에서는 새 문의로 단계별 문구와 DB의
+질문 횟수·다음 행동을 함께 확인한다.
+
+이번 수정의 실제 검증 결과: 관련 테스트 **90개 통과**, 전체 자동 테스트 **679개 통과**,
+변경 Python 2개 파일의 Ruff 린트·포맷 검사와 `git diff --check` 통과.
+전체 테스트는 기존 Windows 임시 폴더 접근 제한을 피하도록 권한이 허용된 환경에서 실행했다.
+실제 Bedrock·Spring DB·Dev에는 연결하지 않았다.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_ai_qa02_question_policy.py tests/test_ai05_routing.py tests/test_intake_graph.py -p no:cacheprovider --tb=short
+.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --tb=short
+.\.venv\Scripts\ruff.exe check app/intake/graph.py tests/test_ai_qa02_question_policy.py
+.\.venv\Scripts\ruff.exe format --check app/intake/graph.py tests/test_ai_qa02_question_policy.py
+git diff --check
+```
