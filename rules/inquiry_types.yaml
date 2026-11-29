@@ -1,5 +1,5 @@
 {
-  "version": "rules-ai05-v3",
+  "version": "rules-ai05-v4",
   "followupLimit": 2,
   "initialQuestionCount": 1,
   "commonRequiredFields": ["symptom"],
