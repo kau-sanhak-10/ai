@@ -41,7 +41,12 @@ from app.intake.intent_rules import intent_evidence_supports, normalize_customer
 from app.intake.providers import AsyncExtractionProvider, ExtractionProvider
 from app.intake.rules import IntakeRules
 from app.intake.symptom_rules import GAS_LEAK_REASON, is_specific_symptom, reports_possible_gas_leak
-from app.intake.work_category_rules import normalize_work_category
+from app.intake.work_category_rules import (
+    INSPECTION_REPAIR_QUESTION,
+    WorkCategoryFollowup,
+    inspection_repair_followup,
+    normalize_work_category,
+)
 
 
 class IntakeState(TypedDict, total=False):
@@ -53,6 +58,7 @@ class IntakeState(TypedDict, total=False):
     analyzedPhotoIds: list[int]
     photoGuidance: list[PhotoGuidance]
     workCategory: CategoryDecision
+    workCategoryFollowup: WorkCategoryFollowup | None
     safety: Safety
     facts: list[Fact]
     conflicts: list[Conflict]
@@ -164,6 +170,7 @@ def build_workflow(
             evidence=raw.intentEvidence,
             message_id=latest.messageId,
         )
+        followup = inspection_repair_followup(state["request"].messages)
         return {
             "stage": "EXTRACT",
             "observations": raw.observations,
@@ -175,7 +182,10 @@ def build_workflow(
                 intent, raw.intentEvidence, latest.content, latest.messageId
             )
             else None,
-            "workCategory": normalize_work_category(raw.workCategory, state["request"].messages),
+            "workCategory": CategoryDecision(value=None, status="UNCONFIRMED")
+            if followup is not None
+            else normalize_work_category(raw.workCategory, state["request"].messages),
+            "workCategoryFollowup": followup,
             "safety": Safety(
                 flag=state["request"].safetyFlag or raw.safety.flag or gas_report,
                 reasons=safety_reasons,
@@ -214,7 +224,11 @@ def build_workflow(
         return [photo for photo in state["request"].photos if photo.photoId not in processed]
 
     def needs_immediate_owner(state: IntakeState) -> bool:
-        return state["safety"].flag or state["intent"] in {"ASK_OWNER", "CALLBACK"}
+        return (
+            state["safety"].flag
+            or state["intent"] in {"ASK_OWNER", "CALLBACK"}
+            or state.get("workCategoryFollowup") == "OWNER_CHECK"
+        )
 
     def needs_image(state: IntakeState) -> str:
         return (
@@ -477,6 +491,16 @@ def build_workflow(
                     reason="고객이 직접 연결 또는 회신을 요청함",
                 ),
             }
+        if state.get("workCategoryFollowup") == "OWNER_CHECK":
+            return {
+                "stage": "DECIDE",
+                "nextAction": NextAction(
+                    action="ESCALATE_TO_OWNER",
+                    ruleReason="DONE",
+                    targetFieldKeys=[],
+                    reason="점검 후 필요 시 수리하는 요청의 작업 판단은 사장님 확인 필요",
+                ),
+            }
         return {"stage": "DECIDE", "nextAction": None}
 
     def choose_route(state: IntakeState) -> str:
@@ -631,7 +655,9 @@ def build_workflow(
         if action.action == "ASK_MORE_INFO":
             if target == "work_category":
                 content = (
-                    "어떤 작업을 원하시는지 알려주실 수 있을까요? "
+                    INSPECTION_REPAIR_QUESTION
+                    if state.get("workCategoryFollowup") == "ASK_INSPECTION_REPAIR"
+                    else "어떤 작업을 원하시는지 알려주실 수 있을까요? "
                     "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
                 )
             elif target == "symptom":

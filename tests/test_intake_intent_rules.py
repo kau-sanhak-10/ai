@@ -314,7 +314,7 @@ def test_dev_work_choice_delegation_handoffs_without_repeating_category(automati
     assert "어떤 작업" not in result.reply.content
     assert result.facts == []
     assert result.inputVersion == 3
-    assert result.ruleVersion == "rules-ai05-v4"
+    assert result.ruleVersion == "rules-ai05-v5"
     assert result.promptVersion == "intake-ai05-v5"
     assert request.model_dump() == before
 
