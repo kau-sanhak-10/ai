@@ -231,6 +231,9 @@ __marimo__/
 *.pth
 *.bin
 *.onnx
+*.npz
+*.pdiparams
+models/
 *.safetensors
 *.ckpt
 *.h5
@@ -242,3 +245,6 @@ __marimo__/
 ### OS ###
 .DS_Store
 Thumbs.db
+
+# Local LLM request audit files
+results/

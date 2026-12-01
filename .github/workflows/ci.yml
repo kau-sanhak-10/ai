@@ -1,0 +1,111 @@
+name: AI CI
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop, main]
+
+concurrency:
+  # 같은 브랜치의 이전 실행 정리: PR은 취소하고 최신만 검사, 머지(push)는 배포 중단 없이 순서대로
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked
+      - run: uv run ruff format --check
+      - run: uv run ruff check
+      - run: uv run pytest
+
+  # develop·main에 머지됐을 때만: 검사 통과 → 이미지 ECR 업로드 → EC2 ilro-ai 배포
+  deploy:
+    if: github.event_name == 'push'
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # main → prod(승인 필요), develop → dev (AWS 역할이 이 환경 이름일 때만 로그인 허용)
+    environment: ${{ github.ref_name == 'main' && 'prod' || 'dev' }}
+    permissions:
+      contents: read
+      # OIDC 토큰 발급 (AWS 키 없이 로그인)
+      id-token: write
+    env:
+      ENV_NAME: ${{ github.ref_name == 'main' && 'prod' || 'dev' }}
+      AWS_REGION: ap-northeast-2
+      ECR_REPOSITORY: ilro-ai
+      INSTANCE_ID: i-0938a912469a8ac43
+
+    steps:
+      - name: 코드 가져오기
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: AWS 로그인 (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::726228202300:role/ilro-github-deploy
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: ECR 로그인
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: 이미지 빌드·업로드
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          TAG="$ENV_NAME-$GITHUB_SHA"
+          IMAGE="$REGISTRY/$ECR_REPOSITORY:$TAG"
+          # 같은 커밋 재실행이면 이미 올린 이미지 재사용 (태그 변경 불가 설정이라 다시 못 올림)
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "이미 있는 이미지 사용: $IMAGE"
+          else
+            # 사진 분석(YOLO·OCR) 의존성 포함, 커밋 번호를 이미지에 기록
+            docker build --build-arg WITH_VISION=1 --build-arg GIT_SHA="$GITHUB_SHA" -t "$IMAGE" .
+            docker push "$IMAGE"
+          fi
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: EC2 배포 (SSM)
+        run: |
+          # deploy.sh를 그대로 보내서 EC2에서 실행
+          # 실행마다 다른 임시 파일 (dev·prod 배포가 동시에 돌아도 서로의 스크립트를 덮어쓰지 않게)
+          # 원격 실행은 최대 15분 (넘으면 SSM이 중단 → 아래 대기 16분 안에 결과를 받음)
+          jq -n --arg script "$(base64 -w0 deploy/deploy.sh)" --arg env "$ENV_NAME" --arg image "$IMAGE" \
+            '{executionTimeout: ["900"], commands: [
+              "f=$(mktemp /tmp/ilro-ai-deploy.XXXXXX)",
+              "echo \($script) | base64 -d > \"$f\"",
+              "rc=0; bash \"$f\" \($env) \($image) || rc=$?",
+              "rm -f \"$f\"",
+              "exit $rc"]}' > params.json
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --comment "ilro-ai $ENV_NAME ${GITHUB_SHA::7}" \
+            --parameters file://params.json \
+            --query Command.CommandId --output text)
+          echo "SSM 명령: $COMMAND_ID"
+
+          # 끝날 때까지 기다림 (5초마다, 최대 16분 = 원격 제한 15분 + 여유 — 롤백까지 끝난 결과를 받기 위해)
+          STATUS=Pending
+          for _ in $(seq 1 192); do
+            sleep 5
+            STATUS=$(aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" \
+              --query Status --output text 2>/dev/null || echo Pending)
+            case "$STATUS" in Pending|InProgress|Delayed) ;; *) break ;; esac
+          done
+
+          # EC2 쪽 출력 그대로 보여줌
+          aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" \
+            --query '[StandardOutputContent, StandardErrorContent]' --output text
+          echo "결과: $STATUS"
+          test "$STATUS" = Success
