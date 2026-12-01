@@ -18,35 +18,40 @@ case "$ENV_NAME" in
   *) echo "알 수 없는 환경: $ENV_NAME" >&2; exit 2 ;;
 esac
 
+# ENV_FILE = 지금 떠 있는 컨테이너의 설정 (배포가 성공했을 때만 바뀜)
+# NEW_FILE = 이번 배포에 쓸 새 설정 (실패하면 버림)
 ENV_FILE="/run/ilro-ai/$ENV_NAME.env"
+NEW_FILE="$ENV_FILE.new"
 
 # 같은 환경 배포가 동시에 돌지 않게 (먼저 온 배포가 끝날 때까지 대기)
 mkdir -p /run/ilro-ai
 exec 9>"/run/ilro-ai/deploy-$ENV_NAME.lock"
 flock 9
 
-# 1. 설정: Parameter Store /ilro-ai/<환경>/ → env 파일 (메모리 폴더, root만 읽기)
+# 1. 새 설정: Parameter Store /ilro-ai/<환경>/ → env 파일 (메모리 폴더, root만 읽기)
 aws ssm get-parameters-by-path --path "/ilro-ai/$ENV_NAME" --with-decryption --region "$REGION" \
   --query 'Parameters[].[Name,Value]' --output text \
-  | sed "s#^/ilro-ai/$ENV_NAME/##; s#\t#=#" > "$ENV_FILE.tmp"
+  | sed "s#^/ilro-ai/$ENV_NAME/##; s#\t#=#" > "$NEW_FILE"
 
 # 환경과 APP_ENV가 다르면(예: prod에 dev 설정) 컨테이너를 건드리기 전에 중단
-if ! grep -qx "APP_ENV=$ENV_NAME" "$ENV_FILE.tmp"; then
+if ! grep -qx "APP_ENV=$ENV_NAME" "$NEW_FILE"; then
   echo "Parameter Store /ilro-ai/$ENV_NAME/APP_ENV 값이 $ENV_NAME이 아님" >&2
+  rm -f "$NEW_FILE"
   exit 1
 fi
-
-# 롤백용으로 지금 설정을 남겨 둠 (재부팅 뒤 첫 배포라 없으면 새 설정을 그대로 씀)
-if [ -f "$ENV_FILE" ]; then cp "$ENV_FILE" "$ENV_FILE.prev"; else cp "$ENV_FILE.tmp" "$ENV_FILE.prev"; fi
-mv "$ENV_FILE.tmp" "$ENV_FILE"
 
 # 2. 새 이미지 받기
 aws ecr get-login-password --region "$REGION" \
   | docker login --username AWS --password-stdin "${IMAGE%%/*}"
 docker pull "$IMAGE"
 
-# 3. 지금 떠 있는 이미지 기억 (롤백용, 처음 배포면 비어 있음)
+# 3. 롤백 준비: 지금 떠 있는 이미지와 그 설정 (처음 배포면 둘 다 없음)
 PREV_IMAGE=$(docker inspect --format '{{.Config.Image}}' "$NAME" 2>/dev/null || true)
+# 설정 파일이 없으면(첫 CD 배포, 재부팅으로 /run 비워짐) 떠 있는 컨테이너에서 설정을 꺼내 둠
+if [ -n "$PREV_IMAGE" ] && [ ! -f "$ENV_FILE" ]; then
+  docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$NAME" | grep . > "$ENV_FILE"
+  echo "이전 설정 파일이 없어 떠 있는 $NAME 컨테이너에서 복구함"
+fi
 DEPLOYED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 # $1 이미지, $2 env 파일
@@ -73,7 +78,8 @@ healthy() {
 
 # 4. 교체 → health 확인
 echo "배포: $NAME ← $IMAGE (이전: ${PREV_IMAGE:-없음})"
-if start "$IMAGE" "$ENV_FILE" && healthy; then
+if start "$IMAGE" "$NEW_FILE" && healthy; then
+  mv "$NEW_FILE" "$ENV_FILE"  # 성공했을 때만 새 설정을 "지금 설정"으로
   echo "성공: $NAME 정상"
   # 안 쓰는 이미지 중 7일 지난 것 정리 (디스크 30GB)
   docker image prune -af --filter "until=168h" >/dev/null || true
@@ -83,12 +89,12 @@ fi
 # 5. 실패 → 로그 남기고, 이전 컨테이너가 있었으면 직전 이미지·설정으로 되돌림
 echo "실패: 90초 안에 /health 200 안 됨. 마지막 로그:" >&2
 docker logs --tail 50 "$NAME" >&2 || true
+rm -f "$NEW_FILE"
 if [ -z "$PREV_IMAGE" ]; then
   echo "이전 컨테이너 없음(첫 배포): 롤백하지 않고 실패로 끝냄. 서버 확인 필요" >&2
   exit 1
 fi
-if start "$PREV_IMAGE" "$ENV_FILE.prev" && healthy; then
-  cp "$ENV_FILE.prev" "$ENV_FILE"  # 설정도 되돌린 상태로 맞춤
+if start "$PREV_IMAGE" "$ENV_FILE" && healthy; then
   echo "롤백 성공: $NAME ← $PREV_IMAGE" >&2
 else
   echo "롤백 실패: 서버 확인 필요" >&2

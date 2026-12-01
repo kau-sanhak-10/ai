@@ -30,7 +30,7 @@ jobs:
     if: github.event_name == 'push'
     needs: check
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     # main → prod(승인 필요), develop → dev (AWS 역할이 이 환경 이름일 때만 로그인 허용)
     environment: ${{ github.ref_name == 'main' && 'prod' || 'dev' }}
     permissions:
@@ -78,8 +78,15 @@ jobs:
       - name: EC2 배포 (SSM)
         run: |
           # deploy.sh를 그대로 보내서 EC2에서 실행
+          # 실행마다 다른 임시 파일 (dev·prod 배포가 동시에 돌아도 서로의 스크립트를 덮어쓰지 않게)
+          # 원격 실행은 최대 15분 (넘으면 SSM이 중단 → 아래 대기 16분 안에 결과를 받음)
           jq -n --arg script "$(base64 -w0 deploy/deploy.sh)" --arg env "$ENV_NAME" --arg image "$IMAGE" \
-            '{commands: ["echo \($script) | base64 -d > /tmp/ilro-ai-deploy.sh", "bash /tmp/ilro-ai-deploy.sh \($env) \($image)"]}' > params.json
+            '{executionTimeout: ["900"], commands: [
+              "f=$(mktemp /tmp/ilro-ai-deploy.XXXXXX)",
+              "echo \($script) | base64 -d > \"$f\"",
+              "rc=0; bash \"$f\" \($env) \($image) || rc=$?",
+              "rm -f \"$f\"",
+              "exit $rc"]}' > params.json
           COMMAND_ID=$(aws ssm send-command \
             --instance-ids "$INSTANCE_ID" \
             --document-name AWS-RunShellScript \
@@ -88,9 +95,9 @@ jobs:
             --query Command.CommandId --output text)
           echo "SSM 명령: $COMMAND_ID"
 
-          # 끝날 때까지 기다림 (5초마다, 최대 10분 — 사진 의존성 때문에 이미지가 커서 받는 데 오래 걸림)
+          # 끝날 때까지 기다림 (5초마다, 최대 16분 = 원격 제한 15분 + 여유 — 롤백까지 끝난 결과를 받기 위해)
           STATUS=Pending
-          for _ in $(seq 1 120); do
+          for _ in $(seq 1 192); do
             sleep 5
             STATUS=$(aws ssm get-command-invocation --command-id "$COMMAND_ID" --instance-id "$INSTANCE_ID" \
               --query Status --output text 2>/dev/null || echo Pending)
