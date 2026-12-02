@@ -53,8 +53,19 @@ if [ -n "$PREV_IMAGE" ] && [ ! -f "$ENV_FILE" ]; then
   echo "이전 설정 파일이 없어 떠 있는 $NAME 컨테이너에서 복구함"
 fi
 DEPLOYED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# 롤백할 때 쓸 이전 배포 시각 (롤백된 컨테이너에 실패한 배포의 시각이 들어가지 않게)
+PREV_DEPLOYED_AT=""
+if [ -n "$PREV_IMAGE" ]; then
+  PREV_DEPLOYED_AT=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$NAME" \
+    | sed -n 's/^DEPLOYED_AT=//p')
+  # 수동으로 띄운 컨테이너라 배포 시각이 없으면 컨테이너 생성 시각으로 대신함 (지금 시각은 X)
+  if [ -z "$PREV_DEPLOYED_AT" ]; then
+    PREV_DEPLOYED_AT=$(date -u -d "$(docker inspect --format '{{.Created}}' "$NAME")" +%Y-%m-%dT%H:%M:%SZ)
+    echo "이전 컨테이너에 DEPLOYED_AT 없음: 생성 시각 $PREV_DEPLOYED_AT 사용"
+  fi
+fi
 
-# $1 이미지, $2 env 파일
+# $1 이미지, $2 env 파일, $3 배포 시각 (DEPLOYED_AT·RULES_DEPLOYED_AT)
 start() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   # 로그는 서버 디스크에 (파일 10MB × 3개까지만 보관)
@@ -62,7 +73,7 @@ start() {
     --memory "$MEMORY" \
     -v "$MODELS_DIR:/models:ro" \
     --log-opt max-size=10m --log-opt max-file=3 \
-    -e DEPLOYED_AT="$DEPLOYED_AT" \
+    -e DEPLOYED_AT="$3" -e RULES_DEPLOYED_AT="$3" \
     --env-file "$2" "$1" >/dev/null
 }
 
@@ -78,7 +89,7 @@ healthy() {
 
 # 4. 교체 → health 확인
 echo "배포: $NAME ← $IMAGE (이전: ${PREV_IMAGE:-없음})"
-if start "$IMAGE" "$NEW_FILE" && healthy; then
+if start "$IMAGE" "$NEW_FILE" "$DEPLOYED_AT" && healthy; then
   mv "$NEW_FILE" "$ENV_FILE"  # 성공했을 때만 새 설정을 "지금 설정"으로
   echo "성공: $NAME 정상"
   # 안 쓰는 이미지 중 7일 지난 것 정리 (디스크 30GB)
@@ -94,7 +105,7 @@ if [ -z "$PREV_IMAGE" ]; then
   echo "이전 컨테이너 없음(첫 배포): 롤백하지 않고 실패로 끝냄. 서버 확인 필요" >&2
   exit 1
 fi
-if start "$PREV_IMAGE" "$ENV_FILE" && healthy; then
+if start "$PREV_IMAGE" "$ENV_FILE" "$PREV_DEPLOYED_AT" && healthy; then
   echo "롤백 성공: $NAME ← $PREV_IMAGE" >&2
 else
   echo "롤백 실패: 서버 확인 필요" >&2
