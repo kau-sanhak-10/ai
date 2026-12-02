@@ -732,6 +732,7 @@ dependencies = [
     { name = "boto3" },
     { name = "fastapi" },
     { name = "google-genai" },
+    { name = "httpx" },
     { name = "langgraph" },
     { name = "openai" },
     { name = "pillow" },
@@ -741,7 +742,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -765,6 +765,7 @@ requires-dist = [
     { name = "boto3", specifier = ">=1.43.126" },
     { name = "fastapi", specifier = ">=0.142.2" },
     { name = "google-genai", specifier = ">=2.32.0" },
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "langgraph", specifier = ">=1.2.14" },
     { name = "openai", specifier = ">=3.36.1" },
     { name = "pillow", specifier = ">=13.0.0" },
@@ -774,7 +775,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = ">=0.28.1" },
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "ruff", specifier = ">=0.16.10" },
 ]

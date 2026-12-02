@@ -8,14 +8,17 @@ Spring DB가 유일한 원본이다. Graph의 State는 요청 동안만 존재�
 from __future__ import annotations
 
 import asyncio
+import inspect
 import operator
 import re
 from collections.abc import Callable
+from functools import wraps
 from itertools import takewhile
 from typing import Annotated, TypedDict, cast
 
 from langgraph.graph import END, START, StateGraph
 
+from app.common.response import AnalysisStage
 from app.intake.context import PROMPT_VERSION, is_explicit_correction
 from app.intake.contracts import (
     AnalyzeRequest,
@@ -141,6 +144,8 @@ def build_workflow(
     *,
     manual_search: ManualSearch = no_manual_results,
     asynchronous: bool = False,
+    manual_version: str | None = None,
+    on_stage: Callable[[AnalysisStage], None] | None = None,
 ):
     """요청별 의존성만 주입한다. checkpointer, 예약·이관 실행 도구는 사용하지 않는다."""
 
@@ -788,11 +793,15 @@ def build_workflow(
                 ):
                     raise ValueError("다른 문의의 사진 근거를 반환할 수 없습니다")
         # 단순 참고 항목 미확인으로 사장님 알림·이관을 생성하면 안 된다.
+        used_manual = any(item.kind == "MANUAL" for item in state["interpretations"])
+        if used_manual and (manual_version is None or not manual_version.strip()):
+            raise ValueError("매뉴얼을 사용한 응답에는 실제 매뉴얼 묶음 버전이 필요합니다")
         output = AnalyzeResult(
             requestId=req.requestId,
             inquiryId=req.inquiryId,
             inputVersion=req.inputVersion,
             ruleVersion=rules.version,
+            manualVersion=manual_version if used_manual else None,
             promptVersion=PROMPT_VERSION,
             decidedBy="RULE",
             modelName=getattr(provider, "model", "mock"),
@@ -816,19 +825,38 @@ def build_workflow(
         validate_schedule_handoff(req, output, rules)
         return {"stage": "SUMMARY", "result": output}
 
+    def tracked(node, stage: AnalysisStage):
+        if on_stage is None:
+            return node
+        if inspect.iscoroutinefunction(node):
+
+            @wraps(node)
+            async def async_node(state: IntakeState) -> dict:
+                on_stage(stage)
+                return await node(state)
+
+            return async_node
+
+        @wraps(node)
+        def sync_node(state: IntakeState) -> dict:
+            on_stage(stage)
+            return node(state)
+
+        return sync_node
+
     graph = StateGraph(IntakeState)
 
     # 1. 노드 등록
-    for name, node in (
-        ("extract_message", aextract_inputs if asynchronous else extract_message),
-        ("merge_facts", merge_facts),
-        ("check_rules", check_rules),
-        ("decide_action", decide_action),
-        ("search_manual", search_manual),
-        ("generate_reply", generate_reply),
-        ("validate_result", validate_result),
+    for name, node, stage in (
+        ("extract_message", aextract_inputs if asynchronous else extract_message, "EXTRACT"),
+        ("merge_facts", merge_facts, "EXTRACT"),
+        ("check_rules", check_rules, "DECIDE"),
+        ("decide_action", decide_action, "DECIDE"),
+        ("search_manual", search_manual, "DECIDE"),
+        ("generate_reply", generate_reply, "SUMMARY"),
+        ("validate_result", validate_result, "SUMMARY"),
     ):
-        graph.add_node(name, node)
+        graph.add_node(name, tracked(node, stage))
 
     # 2. 시작
     graph.add_edge(START, "extract_message")
@@ -837,7 +865,7 @@ def build_workflow(
     if asynchronous:
         graph.add_edge("extract_message", "merge_facts")
     else:
-        graph.add_node("analyze_image", analyze_image)
+        graph.add_node("analyze_image", tracked(analyze_image, "EXTRACT"))
         graph.add_conditional_edges(
             "extract_message",
             needs_image,

@@ -216,6 +216,7 @@ class AnalyzeResult(ContractModel):
     inquiryId: int
     inputVersion: int
     ruleVersion: str
+    manualVersion: str | None = None
     promptVersion: str
     decidedBy: Literal["RULE", "EXTERNAL_API", "SELF_MODEL", "JEV"]
     modelName: str

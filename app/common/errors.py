@@ -7,7 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.common.response import ApiResponse, FieldErrorResponse
+from app.common.response import AnalysisFailure, ApiResponse, FieldErrorResponse
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +24,7 @@ class ErrorCode(Enum):
     AI_MODEL_ERROR = (HTTPStatus.BAD_GATEWAY, "AI 모델 호출에 실패했습니다")
     AI_MODEL_TIMEOUT = (HTTPStatus.GATEWAY_TIMEOUT, "AI 모델 호출 시간이 초과되었습니다")
     AI_RULES_UNAVAILABLE = (HTTPStatus.SERVICE_UNAVAILABLE, "AI 규칙을 읽을 수 없습니다")
+    RULES_UNAVAILABLE = (HTTPStatus.SERVICE_UNAVAILABLE, "규칙을 조회할 수 없습니다")
 
     def __init__(self, status: HTTPStatus, message: str) -> None:
         self.status = status
@@ -42,13 +43,47 @@ class BusinessException(Exception):
         self.error_code = error_code
 
 
-def failure(status: int, code: str, message: str, result: object = None) -> JSONResponse:
+def failure(
+    status: int,
+    code: str,
+    message: str,
+    result: object = None,
+    *,
+    analysis_failure: AnalysisFailure | None = None,
+) -> JSONResponse:
     body = ApiResponse(success=False, code=code, message=message, result=result)
-    return JSONResponse(status_code=status, content=body.model_dump())
+    content = body.model_dump()
+    if analysis_failure is not None:
+        content["failure"] = analysis_failure.model_dump()
+    return JSONResponse(status_code=status, content=content)
 
 
-def from_error_code(error_code: ErrorCode, result: object = None) -> JSONResponse:
-    return failure(error_code.status, error_code.code, error_code.message, result)
+def from_error_code(
+    error_code: ErrorCode,
+    result: object = None,
+    *,
+    analysis_failure: AnalysisFailure | None = None,
+) -> JSONResponse:
+    return failure(
+        error_code.status,
+        error_code.code,
+        error_code.message,
+        result,
+        analysis_failure=analysis_failure,
+    )
+
+
+def _analysis_failure(request: Request) -> AnalysisFailure | None:
+    if request.method != "POST" or request.url.path != "/internal/v1/inquiries/analyze":
+        return None
+    # 입력 검증 오류는 엔드포인트 실행 전에도 발생한다. 모르는 규칙·단계는 null로 둔다.
+    from app.core.config import get_settings
+    from app.intake.diagnostics import AnalysisProgress
+
+    progress = getattr(request.state, "analysis_progress", None)
+    if progress is None:
+        progress = AnalysisProgress(manual_version=get_settings().manual_version)
+    return progress.failure()
 
 
 def _field_name(loc: tuple) -> str:
@@ -59,33 +94,43 @@ def _field_name(loc: tuple) -> str:
 
 async def handle_business(request: Request, exc: BusinessException) -> JSONResponse:
     log.warning("BusinessException: %s", exc.error_code.code)
-    return from_error_code(exc.error_code)
+    return from_error_code(exc.error_code, analysis_failure=_analysis_failure(request))
 
 
 async def handle_validation(request: Request, exc: RequestValidationError) -> JSONResponse:
     errors = exc.errors()
     # JSON 형식 자체가 깨진 요청은 백엔드처럼 필드 목록 없이 응답한다
     if any(e.get("type") == "json_invalid" for e in errors):
-        return from_error_code(ErrorCode.INVALID_INPUT)
+        return from_error_code(ErrorCode.INVALID_INPUT, analysis_failure=_analysis_failure(request))
     fields = [
         FieldErrorResponse(field=_field_name(tuple(e["loc"])), reason=e["msg"]).model_dump()
         for e in errors
     ]
-    return from_error_code(ErrorCode.INVALID_INPUT, fields)
+    return from_error_code(
+        ErrorCode.INVALID_INPUT, fields, analysis_failure=_analysis_failure(request)
+    )
 
 
 async def handle_http(request: Request, exc: StarletteHTTPException) -> JSONResponse:
     if exc.status_code == HTTPStatus.NOT_FOUND:
-        return from_error_code(ErrorCode.RESOURCE_NOT_FOUND)
+        return from_error_code(
+            ErrorCode.RESOURCE_NOT_FOUND, analysis_failure=_analysis_failure(request)
+        )
     if exc.status_code == HTTPStatus.METHOD_NOT_ALLOWED:
-        return from_error_code(ErrorCode.METHOD_NOT_ALLOWED)
+        return from_error_code(
+            ErrorCode.METHOD_NOT_ALLOWED, analysis_failure=_analysis_failure(request)
+        )
     status = HTTPStatus(exc.status_code)
-    return failure(status, status.name, str(exc.detail))
+    return failure(
+        status, status.name, str(exc.detail), analysis_failure=_analysis_failure(request)
+    )
 
 
 async def handle_unexpected(request: Request, exc: Exception) -> JSONResponse:
     log.exception("Unhandled exception")
-    return from_error_code(ErrorCode.INTERNAL_SERVER_ERROR)
+    return from_error_code(
+        ErrorCode.INTERNAL_SERVER_ERROR, analysis_failure=_analysis_failure(request)
+    )
 
 
 def register_exception_handlers(app: FastAPI) -> None:

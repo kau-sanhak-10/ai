@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 import anyio
 from fastapi import FastAPI
 
-from app.api import health, inquiries
+from app.api import health, inquiries, rules
 from app.common.errors import register_exception_handlers
 from app.core.config import get_settings
 from app.intake.audit import configure_audit_logging
@@ -33,6 +33,7 @@ def create_app() -> FastAPI:
     register_exception_handlers(app)
     app.include_router(health.router)
     app.include_router(inquiries.router)
+    app.include_router(rules.router)
     return app
 
 

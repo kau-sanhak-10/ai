@@ -1,0 +1,57 @@
+--- a/docs/api-명세서.md
++++ b/docs/api-명세서.md
+@@ -970,0 +971,13 @@
++**12/2 역할 분리·연동 합의 반영:** AI-08은 FastAPI의 처리 정보·규칙 버전과 내부 조회 데이터를,
++BE-23은 Spring 오류 사례 검토 저장을, BE-24는 운영 조회를, IF-15는 AI CD와 배포 기록을 담당합니다.
++GitHub 토큰은 AI 서버에만 두고 Spring은 내부 API를 호출합니다. 변경·배포 이력의 원본은
++GitHub Commits·Deployments이며 dev는 develop, prod는 main과 해당 환경의 배포 기록을 조회합니다.
++변경 목록은 `rules/inquiry_types.yaml`의 변경 커밋에 한정하고, 현재 배포 커밋과 해당 환경에서
++성공한 과거 배포 커밋을 합칩니다. 규칙 변경이 없는 배포·복구도 보존하며, 규칙 변경도 성공 배포도
++없는 일반 커밋은 제외합니다. 같은 SHA를 중복 표시하지 않고 커밋 시각·SHA 내림차순으로 정렬한
++뒤 페이지를 나눕니다. 전체 건수는 이 목록을 기준으로 계산하며 응답 필드는 변경하지 않습니다.
++`deployed`는 해당 행의 SHA로 해당 환경에 과거 성공한 배포가 확인되었는지,
++`isCurrent`는 실행 중인 서버의 `RULES_COMMIT_SHA`와 같은지를 뜻합니다.
++현재 배포는 서버 메타데이터를 기준으로 하며, 실패한 최신 배포가 현재값을 덮어쓰지 않습니다.
++조회 범위의 전체 페이지·필요한 배포 상태를 읽지 못하면 부분 목록 대신 `RULES_UNAVAILABLE`입니다.
++
+@@ -1068,0 +1082 @@
++    "manualVersion": null,
+@@ -1091,0 +1106,38 @@
++
++**12/2 AI-08·BE-23 추가 합의 — 선택 필드 확장**
++
++- 성공 응답의 `result.manualVersion`은 사용한 매뉴얼 묶음 전체의 불변 버전 문자열입니다.
++  권장 형식은 자료 묶음의 커밋 SHA이며, 매뉴얼을 쓰지 않았으면 `null`입니다.
++  실제 문서 근거는 기존 `interpretations[].reference`의 `documentId`·`page`로 연결합니다.
++  사용한 매뉴얼의 버전을 모르면 성공 결과에 임의 버전을 붙이지 않습니다.
++- 기존 분석 기록의 `stage=DECIDE` 의미는 유지합니다. 실패 단계는 별도 `failedStage`이며
++  `EXTRACT` / `DECIDE` / `SUMMARY` / `null`입니다. 그래프 시작 전 실패나 확인 불가는 `null`입니다.
++  단계별 전체 실행 기록은 추가하지 않습니다.
++- 분석 API의 오류 응답에는 기존 네 필드와 같은 층에 `failure`를 추가합니다.
++  분석 실패의 `result=null`, HTTP 상태·오류 코드와 재시도 정책은 유지합니다.
++  기존 입력 검증 400의 `result=[{field, reason}]`도 유지합니다.
++
++```json
++{
++  "success": false,
++  "code": "AI_MODEL_TIMEOUT",
++  "message": "AI 모델 호출 시간이 초과되었습니다",
++  "result": null,
++  "failure": {
++    "failedStage": "EXTRACT",
++    "promptVersion": "intake-ai05-v5",
++    "ruleVersion": "rules-ai05-v5",
++    "manualVersion": null,
++    "modelName": null
++  }
++}
++```
++
++`failure`의 다섯 필드는 모두 `null`을 허용합니다. 확인된 프롬프트·규칙·매뉴얼 묶음 버전만
++채우며 규칙 로드 실패 등으로 모르면 `null`입니다. 실패의 `manualVersion=null`은 확인 불가를
++뜻합니다. `modelName`은 해당 요청에서 실제 모델 호출을 시도했을 때만 채웁니다.
++모델 ID 설정·클라이언트 생성만으로 호출했다고 보지 않습니다. 예외 원문·고객 원문·비밀키는 넣지 않습니다.
++성공 감사 로그의 `manualVersion`도 실제 응답과 일치시킵니다. 미사용 성공은 `null`이며,
++실패 로그는 확인된 매뉴얼 설정 버전을 기록하는 기존 기준을 유지합니다.
++Spring의 `failed_stage`·`manual_version` 저장 및 검토 API 반영은 BE-23에서 별도로 수행합니다.
++이 단락은 합의된 계약이며 실제 Spring DB 반영·왕복 검증 완료를 의미하지 않습니다.
