@@ -58,6 +58,11 @@ PREV_DEPLOYED_AT=""
 if [ -n "$PREV_IMAGE" ]; then
   PREV_DEPLOYED_AT=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$NAME" \
     | sed -n 's/^DEPLOYED_AT=//p')
+  # 수동으로 띄운 컨테이너라 배포 시각이 없으면 컨테이너 생성 시각으로 대신함 (지금 시각은 X)
+  if [ -z "$PREV_DEPLOYED_AT" ]; then
+    PREV_DEPLOYED_AT=$(date -u -d "$(docker inspect --format '{{.Created}}' "$NAME")" +%Y-%m-%dT%H:%M:%SZ)
+    echo "이전 컨테이너에 DEPLOYED_AT 없음: 생성 시각 $PREV_DEPLOYED_AT 사용"
+  fi
 fi
 
 # $1 이미지, $2 env 파일, $3 배포 시각 (DEPLOYED_AT·RULES_DEPLOYED_AT)
