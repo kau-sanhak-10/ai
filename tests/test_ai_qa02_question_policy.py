@@ -12,6 +12,91 @@ from simulate_ilro_multiturn import SimulatedSpring
 from tests.test_intake_graph import FakeProvider, payload, run, symptom
 
 
+def test_symptom_replies_follow_saved_question_counts_until_handoff():
+    db = SimulatedSpring()
+    cases = [
+        (
+            "보일러가 고장 났어요. 수리받고 싶어요",
+            {},
+            "ASK_MORE_INFO",
+            "난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?",
+        ),
+        (
+            "구체적인 증상은 잘 모르겠어요",
+            {"symptom": 0},
+            "ASK_MORE_INFO",
+            "정확한 고장 원인은 몰라도 괜찮아요. 평소와 달라서 불편했던 점이 있었나요?",
+        ),
+        (
+            "어느 부분이 문제인지 아직 모르겠어요",
+            {"symptom": 1},
+            "ASK_MORE_INFO",
+            "처음 고장이라고 느끼셨을 때 어떤 상황이었나요? 기억나는 내용 한 가지만 말씀해주세요.",
+        ),
+        (
+            "확인하기 어렵고 여전히 모르겠어요",
+            {"symptom": 2},
+            "ESCALATE_TO_OWNER",
+            "지금은 증상을 확인하기 어려워 사장님 확인이 필요해요. "
+            "남겨주신 내용을 바탕으로 상담을 이어가 주세요.",
+        ),
+    ]
+    for content, expected_counts, action, reply in cases:
+        db.add_customer_message(content)
+        req = db.make_request()
+        assert req.askCounts == expected_counts
+        result = run(req, FakeProvider())
+        assert result.nextAction.action == action
+        assert result.nextAction.targetFieldKeys == ["symptom"]
+        assert result.reply.content == reply
+        assert db.apply_result(result) == "APPLIED"
+    assert db.ask_counts == {"symptom": 2}
+    assert result.nextAction.ruleReason == "LOW_CONFIDENCE"
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_other_field_counts_do_not_change_initial_symptom_question(count):
+    result = run(payload(ask_counts={"model": count}), FakeProvider())
+    assert result.nextAction.targetFieldKeys == ["symptom"]
+    assert result.reply.content == (
+        "난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?"
+    )
+
+
+@pytest.mark.parametrize("reason", ["auto_booking_off", "work_category", "manufacturer"])
+def test_non_symptom_handoffs_keep_existing_reply(reason):
+    req = payload(ask_counts={"symptom": 2})
+    provider = FakeProvider(text_facts=[symptom()])
+    rules = load_rules()
+    if reason == "auto_booking_off":
+        req.business.autoBookingEnabled = False
+    elif reason == "work_category":
+        req.askCounts["work_category"] = 2
+        provider.work_category = None
+    else:
+        req.askCounts["manufacturer"] = 2
+        rules.conditionalRequiredFieldsByWorkCategory["REPAIR"] = ["manufacturer"]
+    result = build_workflow(provider, rules).invoke({"request": req, "observations": []})["result"]
+    assert result.nextAction.action == "ESCALATE_TO_OWNER"
+    assert "symptom" not in result.nextAction.targetFieldKeys
+    assert result.reply.content == (
+        "사장님 확인이 필요한 내용입니다. 화면의 상담 연결 절차로 진행해 주세요."
+    )
+
+
+@pytest.mark.parametrize("safety", [False, True])
+def test_safety_or_direct_request_keeps_priority_over_symptom_handoff(safety):
+    req = payload(ask_counts={"symptom": 2})
+    if not safety:
+        req.messages[0].content = "사장님과 직접 이야기하고 싶어요"
+    result = run(req, FakeProvider(safety=safety))
+    assert result.nextAction.action == "ESCALATE_TO_OWNER"
+    assert result.nextAction.ruleReason == ("SAFETY" if safety else "DONE")
+    assert result.reply.content == (
+        "사장님 확인이 필요한 내용입니다. 화면의 상담 연결 절차로 진행해 주세요."
+    )
+
+
 @pytest.mark.parametrize("field", ["symptom", "work_category"])
 @pytest.mark.parametrize("count", [None, 0, 1, 2])
 def test_followup_boundary_for_each_required_question(field, count):

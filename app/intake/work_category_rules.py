@@ -1,8 +1,96 @@
-"""부품 교체를 보일러 본체 교체로 확정하지 않기 위한 보수적 출력 검증."""
+"""교체 대상의 보수적 검증과 점검·수리 복수 요청의 확인 흐름."""
 
 import re
+from typing import Literal
 
 from app.intake.contracts import CategoryDecision, Message
+
+INSPECTION_REPAIR_QUESTION = (
+    "먼저 상태를 점검받고 필요하면 수리하는 방향을 원하시나요? "
+    "판단하기 어려우시면 사장님 확인으로 연결할 수 있어요."
+)
+WorkCategoryFollowup = Literal["ASK_INSPECTION_REPAIR", "OWNER_CHECK", "UNRESOLVED"]
+
+_INSPECTION_REPAIR = re.compile(
+    r"점검(?:이나|또는|혹은|과|및|하고|/|·)수리|"
+    r"수리(?:나|또는|혹은|와|및|하고|/|·)점검|"
+    r"점검(?:받고|후|하고)(?:필요하면|필요시)수리"
+)
+_WORK_WORD = re.compile(r"점검|수리|누수|교체")
+_REJECTED_WORK = re.compile(r"원하지않|원치않|하지마|하지말|주지마|주지말|말고|아니라|필요없")
+_AGREEMENT = re.compile(
+    r"^(?:(?:네|예|응|넵)[,，]?)?"
+    r"(?:그렇다|그렇습니다|그래요|그렇게해주세요|그렇게할게요|맞아요|맞습니다|좋아요)"
+    r"[.!?~。！？]*$|^(?:네|예|응|넵)[.!?~。！？]*$"
+)
+_UNSURE_WORK = re.compile(r"모르겠|잘모르|판단(?:하기|이)?어려")
+_WORK_REQUEST = re.compile(r"원해|원합|원하|받고싶|해주세요|해줘|부탁|진행")
+_CONDITIONAL_REPAIR = re.compile(r"필요(?:하면|시)(?:에는)?수리")
+
+
+def inspection_repair_followup(messages: list[Message]) -> WorkCategoryFollowup | None:
+    """복수 요청의 확인은 한 번만 한다. 동의는 단일 작업 확정 대신 사람 확인으로 연결한다."""
+    latest_index = next(
+        (i for i in range(len(messages) - 1, -1, -1) if messages[i].sender == "CUSTOMER"),
+        None,
+    )
+    if latest_index is None:
+        return None
+    latest = re.sub(r"\s+", "", messages[latest_index].content)
+    preceding = messages[:latest_index]
+    previous_reply = next((m for m in reversed(preceding) if m.sender != "CUSTOMER"), None)
+    if previous_reply is not None and previous_reply.sender == "OWNER":
+        return None
+
+    # 최신 고객이 한 작업으로 바꿨으면 이전 복수 요청을 다시 적용하지 않는다.
+    selection = re.sub(r"(?:점검|수리|누수|교체)(?:은|는|이|가)?(?:아니고|말고|아니라)", "", latest)
+    words = set(_WORK_WORD.findall(selection))
+    if (
+        len(words) == 1
+        and not _REJECTED_WORK.search(selection)
+        and not _UNSURE_WORK.search(latest)
+        and not _CONDITIONAL_REPAIR.search(latest)
+        and (
+            _WORK_REQUEST.search(latest)
+            or re.fullmatch(r"(?:점검|수리|누수|교체)(?:요)?[.!?]*", latest)
+        )
+    ):
+        return None
+
+    if (
+        previous_reply is not None
+        and previous_reply.sender == "AI"
+        and previous_reply.content.strip() == INSPECTION_REPAIR_QUESTION
+    ):
+        if (
+            _AGREEMENT.fullmatch(latest)
+            or _UNSURE_WORK.search(latest)
+            or (_CONDITIONAL_REPAIR.search(latest) and not _REJECTED_WORK.search(latest))
+        ):
+            return "OWNER_CHECK"
+        if _INSPECTION_REPAIR.search(latest) and not _REJECTED_WORK.search(latest):
+            return "OWNER_CHECK"
+        # 거절·다른 답변을 동의나 단일 작업으로 확정하지 않는다.
+        return "UNRESOLVED"
+
+    # 증상 보완을 먼저 한 경우에도 앞선 고객의 복수 요청을 이어서 확인한다.
+    for i in range(latest_index, -1, -1):
+        message = messages[i]
+        if message.sender == "OWNER":
+            return None
+        if message.sender != "CUSTOMER":
+            continue
+        text = re.sub(r"\s+", "", message.content)
+        if _INSPECTION_REPAIR.search(text) and not _REJECTED_WORK.search(text):
+            asked = any(
+                m.sender == "AI" and m.content.strip() == INSPECTION_REPAIR_QUESTION
+                for m in messages[i + 1 : latest_index]
+            )
+            return "UNRESOLVED" if asked else "ASK_INSPECTION_REPAIR"
+        if _WORK_WORD.search(text):
+            return None
+    return None
+
 
 _PART = r"(?:부품|밸브|펌프|센서|배관|조절기|리모컨|열교환기|분배기|기판|점화플러그)(?:본체)?"
 _UNIT = r"보일러(?:본체(?:전체)?|전체|기기)?"

@@ -13,10 +13,12 @@ PR 피드백 반영: 2026-11-25. 모델의 작업 유형만으로 서비스 불�
    모델 오분류만으로 상담을 종료하지 않고 Spring의 사장님 확인·알림 경로로 연결한다.
 3. 제공 작업이면 기존의 필수/참고정보 분리·충돌 확인·항목별 보완 한도를 적용한다.
 4. 작업 유형 미확인은 대화로 확인하고 한도 후 이관한다. 고객에게 유형 선택을 강제하지 않는다.
+   점검·수리 복수 요청은 지정된 질문으로 한 번 확인하고, 동의·판단 위임이면 자동 예약 설정과 무관하게 이관한다.
 5. 제공 작업의 자동 예약만 꺼져 있으면 사장님에게 전달한다.
 6. 조건을 만족하면 `CHECK_SCHEDULE`을 반환한다. 지역·인증·일정·최종 예약은 Spring이 검사한다.
 
-규칙 버전은 `rules-ai05-v3`, 현재 프롬프트 버전은 `intake-ai05-v5`다.
+규칙 버전은 `rules-ai05-v5`, 현재 프롬프트 버전은 `intake-ai05-v5`다.
+11/29 의도 규칙 보완은 아래 별도 기록을 따르며, 11/25의 실호출 17/17은 규칙 v3의 결과다.
 초기 `intake-ai05-v1`의 실제 Bedrock 검증에서 확인한 추출 문제를 보완했으며,
 실행 이력과 제한은 [Bedrock 실검증 기록](AI05_bedrock_live_20261119.md)에 정리했다.
 `UNSERVICEABLE`은 기존 응답 enum으로 유지하지만 모델의 작업 유형과 제공 목록 불일치만으로
@@ -37,6 +39,47 @@ AI/OWNER 메시지는 대상 근거로 사용하지 않으며 모델의 미확�
 유한한 대상·표현 규칙이므로 모든 한국어 표현의 의미 판별을 보장하는 검증기는 아니다.
 
 ## 기존 API 계약과 미합의 확장 보류
+
+### 2026-11-29 점검·수리 복수 요청의 확인 정책
+
+C-09·C-10·B-15와 API 6장의 기존 계약 안에서 처리한다. `work_category_rules.py`가 고객의
+복수 요청과 직전 AI 질문의 답변을 연결하고, LangGraph가 다음 행동·질문을 정한다.
+API 요청·응답 필드·enum과 추출 프롬프트는 바꾸지 않았으며 별도 대화 DB도 추가하지 않는다.
+
+- 고객이 `점검이나 수리를 원해요`처럼 복수 요청을 하면 모델이 한 유형을 선택했더라도
+  작업 유형을 미확인으로 두고 다음 질문을 사용한다. 안전·직접 상담은 우선하며,
+  필수 증상이 부족하면 기존 증상 보완·질문 한도를 먼저 적용한다.
+
+  > 먼저 상태를 점검받고 필요하면 수리하는 방향을 원하시나요? 판단하기 어려우시면 사장님 확인으로 연결할 수 있어요.
+
+- 직전 AI 질문이 위 문구이고 고객이 `네`, `그렇다`, `잘 모르겠어요` 등으로 답하면
+  업체 전체 자동 예약이 켜져 있든 꺼져 있든 `ESCALATE_TO_OWNER`로 넘긴다.
+  이를 `REPAIR/CONFIRMED`로 임의 변환하거나 예약·방문 확정으로 안내하지 않는다.
+- `수리만 받고 싶어요`처럼 단일 작업을 명확히 요청하면 기존 단일 유형 판단·예약 정책을 따른다.
+  자동 예약 활성·필수정보·안전·제공 범위 등 기존 조건을 모두 만족해야 `CHECK_SCHEDULE`이다.
+- 다른 질문에 대한 `네`, 거절·불명확한 답변을 위 제안의 동의로 사용하지 않는다.
+  확인 질문 자체는 반복하지 않으며, 미해결 상태는 기존 보완 한도와 이관 기준을 따른다.
+- 서버는 전달된 `messages`에서 질문 문맥을 복원한다. 동의가 확인된 이관에서는 추가 사진 판독을
+  기다리지 않는다. 비동기 서비스 경로에서는 이 동의를 규칙으로 판정해 추가 모델 호출도 생략한다.
+  일반 이관 답변을 사용하며 실제 문의 상태·알림 적용은 계속 Spring의 책임이다.
+- 기존 확정값·입력 버전·요청 ID·사장님 응대 차단·안전 우선 규약을 유지했다.
+  규칙 버전은 `rules-ai05-v5`이며 프롬프트는 `intake-ai05-v5`다.
+
+복수 요청·동의·조건부 수리·단일 작업 정정·거절·다른 질문·안전 우선·사진 대기 생략과
+FastAPI 비동기 왕복을 포함한 전용 자동 테스트 **49개 통과**.
+최종 전체 로컬 테스트 **728개 통과**. 개인 미추적 테스트를 포함한 작업 폴더 기준이며
+커밋만 분리한 검사는 아니다. 수정한 Python 파일의 Ruff 린트·포맷과 공백 검사도 확인한다.
+SDK 대역을 사용한 로컬 검사이며 새 Bedrock 실호출·Dev 배포·실제 Spring 알림 검증은 수행하지 않았다.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_inspection_repair_followup.py -p no:cacheprovider --tb=short
+.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --tb=short -o faulthandler_timeout=60 --basetemp=artifacts/ai05-multiple-work-20261129-full
+.\.venv\Scripts\ruff.exe check app/intake/graph.py app/intake/work_category_rules.py tests/test_inspection_repair_followup.py tests/test_intake_intent_rules.py
+.\.venv\Scripts\ruff.exe format --check app/intake/graph.py app/intake/work_category_rules.py tests/test_inspection_repair_followup.py tests/test_intake_intent_rules.py
+git diff --check
+```
+
+### 기존 API 범위
 
 WBS의 요구사항은 고객이 작업 유형을 수정할 수 있고 최신 상태에 맞게 처리되어야 한다는 것이다.
 `currentWorkCategory`라는 요청 필드 자체를 요구하지는 않는다. 원래 API 6.2에도 이 필드는 없다.
@@ -149,6 +192,41 @@ API 요청·결과의 식별자는 비교하되 원문·비밀키·서명 URL·�
 .\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --tb=short --basetemp=artifacts/ai05-full-tmp
 .\.venv\Scripts\ruff.exe check
 .\.venv\Scripts\ruff.exe format --check
+git diff --check
+```
+
+### 2026-11-29 전문가 확인 요청·희망 표현 보완
+
+사용자가 제공한 Dev 문의 47번의 분석 기록에서, 고객이 작업을 모르겠으니 사장님이 와서
+확인해 달라고 했는데 작업 유형을 재질문한 것을 확인했다. 제조사·증상·최신 대화는 전달됐지만,
+사람에게 판단을 맡기는 의도를 기존 규칙이 놓쳤다. 관련 기능은 C-09·C-10·B-15다.
+
+- `intent_rules.py`에서 `해주셨으면 해요` 등 현재 희망 표현을 과거 설명과 구분했다.
+  희망 어미 이외의 과거·인용·거절 검사는 유지한다.
+- 같은 최신 고객 메시지에 판단의 불확실성과 사장님·기사님 등에게 확인·판단을 요청하는
+  표현이 함께 있으면 `ASK_OWNER`로 정규화한다. 문장이 나뉘어 있어도 같은 메시지 안에서 확인한다.
+  일반 방문·수리·점검 요청이나 단순 정보 미확인만으로는 이관하지 않는다.
+- 기존 그래프의 직접 상담 우선 분기를 사용하므로, 작업 유형 미확인·질문 횟수·자동 예약 설정과
+  관계없이 해당 요청에서 `ESCALATE_TO_OWNER`를 반환한다. 방문·예약 확정은 약속하지 않는다.
+- 최신 메시지만 판단해 과거 인계 요청이 새 고객 정정을 덮어쓰지 않게 했으며,
+  기존 최신 메시지 ID·원문 근거 검증과 API 요청·응답 필드·enum을 유지했다.
+- 프롬프트는 `intake-ai05-v5`를 유지하고 규칙 식별자를 `rules-ai05-v4`로 올렸다.
+  유한한 표현 규칙이므로 모든 한국어 요청의 의미 판별을 보장하지는 않는다.
+
+이번 보완의 자동 검사는 실제 Bedrock 호출과 구분한다. 새 규칙의 Dev 배포 후 문의 47번과
+같은 대화를 새 문의로 재현해 `intent=ASK_OWNER`, `ESCALATE_TO_OWNER`, 문의 `OWNER_CHECK`와
+알림·화면 반영을 확인해야 한다. 11/25의 Bedrock 검증 결과를 새 규칙의 실호출 결과로 재사용하지 않는다.
+
+검증 결과: 관련 3개 파일의 초기 회귀 검사 244개, 최종 전체 로컬 테스트 **671개 통과**.
+최종 전체 검사에는 추가한 희망 표현·거절·방문·최신 정정 사례와 문의 47번 재현을 포함한다.
+개인 미추적 테스트를 포함한 현재 작업 폴더 기준이며 커밋만 분리한 검사는 아니다.
+수정한 Python 파일의 Ruff 린트·포맷과 `git diff --check`도 통과했다.
+새 Bedrock 실호출·공유 Dev 변경·커밋·push는 수행하지 않았다.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --tb=short -o faulthandler_timeout=60 --basetemp=artifacts/ai05-intent-20261129-full
+.\.venv\Scripts\ruff.exe check app/intake/intent_rules.py tests/test_intake_intent_rules.py
+.\.venv\Scripts\ruff.exe format --check app/intake/intent_rules.py tests/test_intake_intent_rules.py
 git diff --check
 ```
 
