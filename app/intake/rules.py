@@ -7,7 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.intake.contracts import FieldKey, WorkCategory
 
-RULES_PATH = Path(__file__).resolve().parents[2] / "rules" / "inquiry_types.yaml"
+RULES_FILE = "rules/inquiry_types.yaml"
+RULES_PATH = Path(__file__).resolve().parents[2] / RULES_FILE
 
 
 class IntakeRules(BaseModel):
@@ -31,6 +32,13 @@ class IntakeRules(BaseModel):
 
 
 def load_rules(path: Path = RULES_PATH) -> IntakeRules:
+    try:
+        return parse_rules(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError("AI_RULES_UNAVAILABLE") from exc
+
+
+def parse_rules(content: str) -> IntakeRules:
     """외부 YAML 파서 의존 없이 YAML 호환 JSON 문법으로 작성한 규칙을 읽는다.
 
     규칙이 없거나 깨졌다면 임의 기본값으로 조용히 진행하지 않는다.
@@ -43,8 +51,6 @@ def load_rules(path: Path = RULES_PATH) -> IntakeRules:
         return result
 
     try:
-        return IntakeRules.model_validate(
-            json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=no_duplicate_keys)
-        )
-    except (OSError, ValueError, ValidationError) as exc:
+        return IntakeRules.model_validate(json.loads(content, object_pairs_hook=no_duplicate_keys))
+    except (ValueError, ValidationError) as exc:
         raise RuntimeError("AI_RULES_UNAVAILABLE") from exc
