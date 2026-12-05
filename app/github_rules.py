@@ -1,5 +1,6 @@
 """GitHub의 커밋·Deployments를 읽기만 한다. 토큰·응답 원문을 기록하지 않는다."""
 
+import re
 from typing import Literal
 
 import httpx
@@ -62,12 +63,21 @@ class GitHubRulesClient:
             if next_link is None:
                 return items
             # GitHub가 반환한 URL로 인증 토큰을 보내지 않고 고정 경로·다음 쪽만 사용한다.
-            next_url = httpx.URL(next_link["url"])
+            try:
+                next_url = httpx.URL(next_link["url"])
+            except httpx.InvalidURL as exc:
+                raise GitHubHistoryUnavailable() from exc
+            # GitHub는 저장소 이름 대신 숫자 ID를 쓰는 페이지 링크도 반환한다.
+            valid_path = (
+                next_url.path == self.prefix + path
+                or re.fullmatch(r"/repositories/[1-9][0-9]*" + re.escape(path), next_url.path)
+                is not None
+            )
             if (
                 not batch
                 or next_url.scheme != "https"
                 or next_url.host != "api.github.com"
-                or next_url.path != self.prefix + path
+                or not valid_path
                 or next_url.params.get("page") != str(page + 1)
             ):
                 raise GitHubHistoryUnavailable()

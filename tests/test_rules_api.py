@@ -68,6 +68,26 @@ def test_current_returns_validated_local_file_and_deployment(rules_client, rules
     }
 
 
+@pytest.mark.parametrize(
+    "deployed_at, expected",
+    [
+        ("2026-11-30T01:00:00Z", "2026-11-30T10:00:00+09:00"),
+        ("2026-11-30T10:00:00+09:00", "2026-11-30T10:00:00+09:00"),
+        ("2026-11-29T20:00:00-05:00", "2026-11-30T10:00:00+09:00"),
+        ("2026-11-30T01:00:00.123456+00:00", "2026-11-30T10:00:00.123456+09:00"),
+    ],
+)
+def test_current_accepts_timezone_bearing_iso_timestamp(
+    monkeypatch, rules_file, deployed_at, expected
+):
+    monkeypatch.setenv("INTERNAL_KEY", KEY)
+    monkeypatch.setenv("RULES_COMMIT_SHA", COMMIT)
+    monkeypatch.setenv("RULES_DEPLOYED_AT", deployed_at)
+    response = TestClient(create_app()).get(CURRENT, headers=HEADERS)
+    assert response.status_code == 200
+    assert response.json()["result"]["deployedAt"] == expected
+
+
 @pytest.mark.parametrize("path", [CURRENT, HISTORY])
 @pytest.mark.parametrize("key", [None, "wrong"])
 def test_authentication_rejects_before_reading_sources(rules_client, monkeypatch, path, key):
@@ -112,6 +132,11 @@ def test_rules_are_read_only(rules_client, rules_file, path, method):
         ("RULES_DEPLOYED_AT", ""),
         ("RULES_DEPLOYED_AT", "not-a-date"),
         ("RULES_DEPLOYED_AT", "2026-11-30T10:00:00"),
+        ("RULES_DEPLOYED_AT", "20261130"),
+        ("RULES_DEPLOYED_AT", "1796000400"),
+        ("RULES_DEPLOYED_AT", "1796000400000"),
+        ("RULES_DEPLOYED_AT", "1796000400.5"),
+        ("RULES_DEPLOYED_AT", "-1"),
     ],
 )
 def test_invalid_metadata_does_not_invent_deployment(monkeypatch, rules_file, name, value):

@@ -16,6 +16,7 @@ LATEST = "b" * 40
 PREVIOUS = "c" * 40
 OTHER = "d" * 40
 BASE = "/repos/kau-sanhak-10/ai"
+CANONICAL_BASE = "/repositories/1404728704"
 PATH = "/internal/v1/rules/history"
 HEADERS = {"X-Internal-Key": "test-internal"}
 REAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -52,6 +53,7 @@ class FakeGitHub:
         self.requests = []
         self.override = None
         self.delay = 0
+        self.canonical_links = True
 
     async def handle(self, request):
         self.requests.append(request)
@@ -89,6 +91,8 @@ class FakeGitHub:
         headers = {}
         if page * 100 < len(items):
             next_url = request.url.copy_set_param("page", page + 1)
+            if self.canonical_links:
+                next_url = next_url.copy_with(path=CANONICAL_BASE + path[len(BASE) :])
             headers["Link"] = f'<{next_url}>; rel="next"'
         return httpx.Response(200, json=batch, headers=headers)
 
@@ -177,14 +181,20 @@ def test_inactive_without_success_evidence_is_not_reported_as_undeployed(github)
     assert_unavailable(get_history())
 
 
-def test_success_on_second_status_page_is_found(github):
+@pytest.mark.parametrize("canonical_links", [False, True])
+def test_success_on_second_status_page_is_found(github, canonical_links):
+    github.canonical_links = canonical_links
     github.deployments = [{"id": 1, "sha": PREVIOUS, "environment": "dev"}]
     github.statuses = {1: [{"state": "pending"}] * 100 + [{"state": "success"}]}
     assert get_history().json()["result"]["content"][2]["deployed"] is True
     assert len([r for r in github.requests if r.url.path.endswith("/statuses")]) == 2
 
 
-def test_commit_pagination_is_complete_and_pinned_to_initial_head(github, monkeypatch):
+@pytest.mark.parametrize("canonical_links", [False, True])
+def test_commit_pagination_is_complete_and_pinned_to_initial_head(
+    github, monkeypatch, canonical_links
+):
+    github.canonical_links = canonical_links
     github.commits = [commit(LATEST)] + [commit(f"{n:040x}") for n in range(100)]
     monkeypatch.setenv("RULES_COMMIT_SHA", LATEST)
     get_settings.cache_clear()
@@ -199,12 +209,16 @@ def test_commit_pagination_is_complete_and_pinned_to_initial_head(github, monkey
     assert all(r.url.params["path"] == RULES_FILE for r in requests)
 
 
-def test_deployment_pagination_does_not_hide_an_older_success(github):
+@pytest.mark.parametrize("canonical_links", [False, True])
+def test_deployment_pagination_does_not_hide_an_older_success(github, canonical_links):
+    github.canonical_links = canonical_links
     github.deployments = [{"id": n, "sha": OTHER, "environment": "prod"} for n in range(1, 101)] + [
         {"id": 101, "sha": PREVIOUS, "environment": "dev"}
     ]
     github.statuses = {101: [{"state": "success"}]}
     assert get_history().json()["result"]["content"][2]["deployed"] is True
+    requests = [r for r in github.requests if r.url.path == BASE + "/deployments"]
+    assert [r.url.params["page"] for r in requests] == ["1", "2"]
 
 
 def test_out_of_range_page_is_not_a_query_failure(github):
@@ -328,6 +342,38 @@ def test_malformed_or_unsafe_sources_never_become_empty_success(github, kind):
     github.override = override
     assert_unavailable(get_history())
     assert all(r.url.host == "api.github.com" for r in github.requests)
+
+
+@pytest.mark.parametrize(
+    "next_link",
+    [
+        "https://api.github.com:invalid/repos/kau-sanhak-10/ai/commits?page=2",
+        "https://api.github.com/repositories/not-an-id/commits?page=2",
+        "https://api.github.com/repositories/1404728704/deployments?page=2",
+        "https://api.github.com/repositories/1404728704/commits/extra?page=2",
+        "https://api.github.com/repositories/1404728704/commits?page=3",
+        "https://other.example/repositories/1404728704/commits?page=2",
+        "http://api.github.com/repositories/1404728704/commits?page=2",
+    ],
+)
+def test_invalid_pagination_link_returns_503_without_following_it(github, next_link, caplog):
+    github.override = lambda r: (
+        httpx.Response(200, json=github.commits, headers={"Link": f'<{next_link}>; rel="next"'})
+        if r.url.path == BASE + "/commits"
+        else None
+    )
+    response = get_history()
+    assert_unavailable(response)
+    assert [r.url.path for r in github.requests] == [BASE + "/commits/develop", BASE + "/commits"]
+    assert "private-test-token" not in response.text + caplog.text
+
+
+@pytest.mark.parametrize("deployed_at", ["20261130", "1796000400", "1796000400000"])
+def test_invalid_deployment_timestamp_does_not_contact_github(github, monkeypatch, deployed_at):
+    monkeypatch.setenv("RULES_DEPLOYED_AT", deployed_at)
+    get_settings.cache_clear()
+    assert_unavailable(get_history())
+    assert github.requests == []
 
 
 def test_timeout_is_shared_across_requests_and_never_returns_partial_history(github, monkeypatch):

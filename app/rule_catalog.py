@@ -11,6 +11,7 @@ from pydantic import (
     Field,
     ValidationError,
     field_serializer,
+    field_validator,
     model_validator,
 )
 
@@ -32,6 +33,16 @@ class CurrentRulesResult(BaseModel):
     commitSha: str = Field(pattern=r"^[0-9a-fA-F]{40}$")
     deployedAt: AwareDatetime
     files: list[RuleFile] = Field(min_length=1)
+
+    @field_validator("deployedAt", mode="before")
+    @classmethod
+    def require_iso_deployed_at(cls, value: object) -> datetime:
+        # 숫자 문자열을 Unix 시각으로 자동 변환하지 않고 ISO 형식으로 먼저 읽는다.
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        if not isinstance(value, datetime):
+            raise ValueError("배포 시각은 시간대를 포함한 ISO 8601 형식이어야 합니다")
+        return value
 
     @field_serializer("deployedAt")
     def serialize_deployed_at(self, value: datetime) -> str:
