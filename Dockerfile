@@ -25,6 +25,10 @@ RUN groupadd --system --gid 10001 app && useradd --system --uid 10001 --gid app 
 WORKDIR /app
 COPY --from=builder --chown=app:app /app /app
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 HOME=/tmp
+# 이 이미지가 어느 커밋으로 빌드됐는지 (CD가 --build-arg GIT_SHA=커밋으로 넣음, 손으로 빌드하면 unknown)
+# RULES_COMMIT_SHA = 규칙 조회 API가 읽는 이름 (규칙 YAML도 같은 레포라 같은 커밋, 롤백하면 이미지와 같이 되돌아감)
+ARG GIT_SHA=unknown
+ENV GIT_SHA=$GIT_SHA RULES_COMMIT_SHA=$GIT_SHA
 USER app
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
