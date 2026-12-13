@@ -30,14 +30,20 @@ _AGREEMENT = re.compile(
     r"(?:그렇다|그렇습니다|그래요|그렇게해주세요|그렇게할게요|맞아요|맞습니다|좋아요)"
     r"[.!?~。！？]*$|^(?:네|예|응|넵)[.!?~。！？]*$"
 )
-_WORK_REQUEST = re.compile(r"원해|원합|원하|받고싶|해주세요|해줘|부탁|요청|진행|와주세요|와줘")
+_WORK_REQUEST = re.compile(
+    r"원해|원합|원하|받고싶|해주세요|해줘|부탁|요청|진행|와주(?:세요|실)|와줘"
+)
 _CONDITIONAL_REPAIR = re.compile(r"필요(?:하면|시)(?:에는)?수리")
 
 
-def _is_single_work_request(text: str) -> bool:
+def _work_selection(text: str) -> str:
     selection = re.sub(r"(?:점검|수리|누수|교체)(?:은|는|이|가)?(?:아니고|말고|아니라)", "", text)
     # '누수 수리'는 LEAK 한 작업이며, '누수 수리나 점검'은 여전히 복수 선택이다.
-    selection = selection.replace("누수수리", "누수")
+    return selection.replace("누수수리", "누수")
+
+
+def _is_single_work_request(text: str) -> bool:
+    selection = _work_selection(text)
     return bool(
         len(set(_WORK_WORD.findall(selection))) == 1
         and not _REJECTED_WORK.search(selection)
@@ -84,18 +90,32 @@ def visit_purpose_followup(
         return None
     # 방문 의사만으로 모델이 점검·수리를 확정하지 못하게 한다.
     # 최신 고객의 작업 요청을 우선하며 AI의 선택지 문구는 근거로 쓰지 않는다.
+    category_word = {
+        "INSPECTION": "점검",
+        "REPAIR": "수리",
+        "LEAK": "누수",
+        "REPLACEMENT": "교체",
+    }.get(category.value)
     for message in reversed(messages[: latest_index + 1]):
         if message.sender == "OWNER":
             break
         text = re.sub(r"\s+", "", message.content)
         if message.sender == "CUSTOMER" and _WORK_WORD.search(text):
-            if (
-                _is_single_work_request(text)
-                and category.status == "CONFIRMED"
-                and category.value is not None
-            ):
+            if category.status != "CONFIRMED" or set(_WORK_WORD.findall(_work_selection(text))) != {
+                category_word
+            }:
+                break
+            if _is_single_work_request(text):
                 return None
-            break
+            if (
+                _REJECTED_WORK.search(text)
+                or re.search(r"취소|싫|싶지않|싶진않", text)
+                or has_work_uncertainty(text)
+                or _CONDITIONAL_REPAIR.search(text)
+            ):
+                break
+            # 같은 작업을 언급한 일정 문의만으로 기존 요청을 미확인으로 돌리지 않는다.
+            # 거절·복수 선택이 없을 때만 더 앞선 고객의 명시적 작업 요청을 확인한다.
     return "ASK_VISIT_PURPOSE"
 
 

@@ -185,6 +185,47 @@ def test_confirmed_earlier_work_is_reused_when_customer_asks_for_visit():
     assert result.nextAction.action == "CHECK_SCHEDULE"
 
 
+@pytest.mark.parametrize("followup", ["내일 수리 와주실 수 있나요?", "내일 수리 방문 가능한가요?"])
+def test_scheduling_question_preserves_work_confirmed_in_previous_turn(followup):
+    db = SimulatedSpring(
+        fields={
+            "symptom": ExistingField(
+                fieldKey="symptom", value="난방이 안 나와요", source="CUSTOMER", status="CONFIRMED"
+            )
+        }
+    )
+    db.add_customer_message("수리를 원해요")
+    first = run(db.make_request(), FakeProvider(work_category="REPAIR"))
+    assert first.nextAction.action == "CHECK_SCHEDULE"
+    assert db.apply_result(first) == "APPLIED"
+    db.add_customer_message(followup)
+    second = run(db.make_request(), FakeProvider(work_category="REPAIR"))
+    assert second.workCategory.value == "REPAIR"
+    assert second.workCategory.status == "CONFIRMED"
+    assert second.nextAction.action == "CHECK_SCHEDULE"
+    assert second.reply.content != VISIT_PURPOSE_QUESTION
+
+
+@pytest.mark.parametrize(
+    "followup",
+    [
+        "수리 방문은 원하지 않아요. 방문 점검이나 교체를 원해요",
+        "수리 방문은 취소할게요. 방문만 원해요",
+        "수리인지 점검인지 모르겠어요. 방문을 원해요",
+        "누수 수리나 점검 방문을 원해요",
+    ],
+)
+def test_older_work_request_does_not_override_latest_unresolved_work(followup):
+    req = visit_request(followup)
+    req.messages.insert(
+        0,
+        Message(messageId=898, sender="CUSTOMER", content="수리를 원해요", createdAt="2026-12-14"),
+    )
+    result = run(req, FakeProvider(work_category="REPAIR"))
+    assert result.workCategory.status == "UNCONFIRMED"
+    assert result.nextAction.action != "CHECK_SCHEDULE"
+
+
 def test_visit_purpose_and_repair_selection_across_saved_turns():
     db = SimulatedSpring(
         fields={
