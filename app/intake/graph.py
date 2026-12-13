@@ -662,7 +662,7 @@ def build_workflow(
                 content = (
                     INSPECTION_REPAIR_QUESTION
                     if state.get("workCategoryFollowup") == "ASK_INSPECTION_REPAIR"
-                    else "어떤 작업을 원하시는지 알려주실 수 있을까요? "
+                    else "어떤 작업을 원하시는지 알려주실 수 있을까요? (점검, 수리, 교체 등) "
                     "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
                 )
             elif target == "symptom":
@@ -760,7 +760,7 @@ def build_workflow(
                     "UNREADABLE": f"첨부한 사진에서 {target_label}의 일부 정보를 읽지 못했어요.",
                     "FILE_UNREADABLE": "첨부한 사진 파일을 읽지 못했어요.",
                 }[guidance.reason]
-                content += f" {photo_status}"
+                content = f"{photo_status}\n\n{content}"
         return {"stage": "SUMMARY", "reply": Reply(content=content), "interpretations": []}
 
     def validate_result(state: IntakeState) -> dict:

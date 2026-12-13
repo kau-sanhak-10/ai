@@ -49,6 +49,31 @@ def test_specific_answer_replaces_vague_symptom_without_conflict(previous_status
     assert result.nextAction.action == "CHECK_SCHEDULE"
 
 
+@pytest.mark.parametrize("followup_count", [0, 1, 2])
+def test_display_symptom_advances_to_work_category_after_vague_turn(followup_count):
+    value = "조절기 화면이 안나와요"
+    req = payload(
+        fields=[
+            {
+                "fieldKey": "symptom",
+                "value": "조절기가 고장났어요",
+                "source": "CUSTOMER",
+                "status": "UNCONFIRMED",
+                "unconfirmedReason": "NOT_PROVIDED",
+                "messageId": 899,
+            }
+        ],
+        ask_counts={"symptom": followup_count},
+    )
+    req.messages[0].content = value
+    result = run(req, FakeProvider(text_facts=[{**symptom(), "value": value}], work_category=None))
+    assert result.conflicts == []
+    assert result.facts[0].status == "CONFIRMED"
+    assert result.facts[0].value == value
+    assert result.nextAction.action == "ASK_MORE_INFO"
+    assert result.nextAction.targetFieldKeys == ["work_category"]
+
+
 @pytest.mark.parametrize("adapter", ["openai", "gemini"])
 @pytest.mark.parametrize(
     "intent, text",
@@ -195,6 +220,24 @@ def test_field_evidence_does_not_imply_whole_photo_is_processed():
         ("난방 관련 문의입니다", False),
         ("온수 문의예요. 보일러가 이상해요", False),
         ("전원이 안 들어와요", True),
+        ("조절기 전원이 안들어와요", True),
+        ("조절기 화면이 안나와요", True),
+        ("조절기 화면이 안나온다고요", True),
+        ("조절기 화면이 안보여요", True),
+        ("조절기 화면이 안 보입니다", True),
+        ("화면이 나오지 않아요", True),
+        ("화면이 보이지 않아요", True),
+        ("표시창이 안 켜져요", True),
+        ("디스플레이가 표시되지 않아요", True),
+        ("조절기 화면 불작동", True),
+        ("화면에 아무것도 안 나와요", True),
+        ("조절기가 고장났어요", False),
+        ("조절기 화면이요", False),
+        ("조절기 화면은 잘 나와요", False),
+        ("조절기 화면이 안 나오는 건 아니에요", False),
+        ("조절기 화면이 안 보이는 건 아니에요", False),
+        ("조절기 화면이 안 나오는지는 모르겠어요", False),
+        ("조절기 화면이 보이지 않는지는 잘 모르겠어요", False),
         ("난방은 되고 온수만 안 나와요", True),
         ("방이 안 따뜻해져요", True),
         ("방이 안 따뜻해짐", True),
@@ -262,7 +305,10 @@ def test_topic_only_symptom_can_be_clarified_without_conflict(value):
     assert result.nextAction.action == "CHECK_SCHEDULE"
 
 
-@pytest.mark.parametrize("value", ["온수 불작동", "난방 불작동", "온수 불작동/난방 불작동"])
+@pytest.mark.parametrize(
+    "value",
+    ["온수 불작동", "난방 불작동", "온수 불작동/난방 불작동", "조절기 화면이 안 나와요"],
+)
 @pytest.mark.parametrize("reextract", [False, True])
 def test_saved_normalized_symptom_is_not_asked_again(value, reextract):
     req = payload(
