@@ -1,7 +1,6 @@
 """GitHub의 커밋·Deployments를 읽기만 한다. 토큰·응답 원문을 기록하지 않는다."""
 
 import re
-from typing import Literal
 
 import httpx
 from pydantic import AwareDatetime, BaseModel, Field
@@ -36,7 +35,9 @@ class GitHubDeployment(BaseModel):
 
 
 class GitHubDeploymentStatus(BaseModel):
-    state: Literal["error", "failure", "inactive", "in_progress", "queued", "pending", "success"]
+    # GitHub는 문서에 없는 상태(Environments 승인 대기의 waiting 등)도 보낸다.
+    # 판단에는 success·inactive만 쓰므로 값 목록을 제한하지 않는다.
+    state: str
 
 
 class GitHubRulesClient:
