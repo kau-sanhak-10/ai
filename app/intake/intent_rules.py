@@ -35,6 +35,8 @@ _CALLBACK_TOPIC = re.compile(r"전화(?!번호)|연락(?!처|번호)|회신|콜�
 _WORK_UNCERTAINTY = re.compile(r"잘모르|모르겠|판단(?:하기|이)?어려")
 _REVIEW_PERSON = re.compile(r"사장님|담당자|기사님|전문가")
 _REVIEW_ACTION = re.compile(r"확인|판단|봐주|봐줘|보아주|살펴|점검")
+_VISIT_ACTION = re.compile(r"방문|와서|와주|와줘|오셔서")
+_VISIT_CANCELLATION = re.compile(r"취소|오지마|오지말|오시지마|오시지말")
 
 
 def _is_request(clause: str, intent: str, *, latest_message: str) -> bool:
@@ -50,10 +52,20 @@ def _is_request(clause: str, intent: str, *, latest_message: str) -> bool:
         # 방문·수리 요청 자체와 구분한다. 같은 최신 메시지에서 판단을 사람에게 맡길 때만 이관한다.
         return bool(
             _WORK_UNCERTAINTY.search(re.sub(r"\s+", "", latest_message))
-            and _REVIEW_PERSON.search(compact)
+            and (_REVIEW_PERSON.search(compact) or _VISIT_ACTION.search(compact))
             and _REVIEW_ACTION.search(compact)
         )
+    if intent == "BOOK":
+        return bool(_VISIT_ACTION.search(compact) and not _VISIT_CANCELLATION.search(compact))
     return intent == "CALLBACK" and bool(_CALLBACK_TOPIC.search(compact))
+
+
+def requests_visit(message: str) -> bool:
+    """방문 희망을 찾되, 거절·과거 설명을 새 방문 요청으로 사용하지 않는다."""
+    return any(
+        _is_request(clause, "BOOK", latest_message=message)
+        for clause in _CLAUSE_BREAK.split(message)
+    )
 
 
 def intent_evidence_matches(

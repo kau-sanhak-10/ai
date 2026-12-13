@@ -4,12 +4,19 @@ import re
 from typing import Literal
 
 from app.intake.contracts import CategoryDecision, Message
+from app.intake.intent_rules import requests_visit
 
 INSPECTION_REPAIR_QUESTION = (
     "먼저 상태를 점검받고 필요하면 수리하는 방향을 원하시나요? "
     "판단하기 어려우시면 사장님 확인으로 연결할 수 있어요."
 )
-WorkCategoryFollowup = Literal["ASK_INSPECTION_REPAIR", "OWNER_CHECK", "UNRESOLVED"]
+VISIT_PURPOSE_QUESTION = (
+    "방문을 원하시는군요. 상태 점검을 원하시나요, 수리를 원하시나요? "
+    "어떤 작업이 필요한지 모르시면 사장님 확인으로 연결할 수 있어요."
+)
+WorkCategoryFollowup = Literal[
+    "ASK_INSPECTION_REPAIR", "ASK_VISIT_PURPOSE", "OWNER_CHECK", "UNRESOLVED"
+]
 
 _INSPECTION_REPAIR = re.compile(
     r"점검(?:이나|또는|혹은|과|및|하고|/|·)수리|"
@@ -28,6 +35,69 @@ _WORK_REQUEST = re.compile(r"원해|원합|원하|받고싶|해주세요|해줘|
 _CONDITIONAL_REPAIR = re.compile(r"필요(?:하면|시)(?:에는)?수리")
 
 
+def _is_single_work_request(text: str) -> bool:
+    selection = re.sub(r"(?:점검|수리|누수|교체)(?:은|는|이|가)?(?:아니고|말고|아니라)", "", text)
+    return bool(
+        len(set(_WORK_WORD.findall(selection))) == 1
+        and not _REJECTED_WORK.search(selection)
+        and not re.search(r"취소|싫|싶지않|싶진않", text)
+        and not _UNSURE_WORK.search(text)
+        and not _CONDITIONAL_REPAIR.search(text)
+        and (
+            _WORK_REQUEST.search(text)
+            or re.fullmatch(r"(?:점검|수리|누수|교체)(?:요)?[.!?]*", text)
+        )
+    )
+
+
+def visit_purpose_followup(
+    messages: list[Message], category: CategoryDecision
+) -> WorkCategoryFollowup | None:
+    latest_index = next(
+        (i for i in range(len(messages) - 1, -1, -1) if messages[i].sender == "CUSTOMER"),
+        None,
+    )
+    if latest_index is None:
+        return None
+    latest = re.sub(r"\s+", "", messages[latest_index].content)
+    previous_reply = next(
+        (m for m in reversed(messages[:latest_index]) if m.sender != "CUSTOMER"), None
+    )
+    if previous_reply is not None and previous_reply.sender == "OWNER":
+        return None
+    if (
+        previous_reply is not None
+        and previous_reply.sender == "AI"
+        and previous_reply.content.endswith(VISIT_PURPOSE_QUESTION)
+    ):
+        if _is_single_work_request(latest):
+            return None
+        if _REJECTED_WORK.search(latest) or re.search(r"취소|싫", latest):
+            return "UNRESOLVED"
+        if _UNSURE_WORK.search(latest):
+            return "OWNER_CHECK"
+        if _AGREEMENT.fullmatch(latest) or requests_visit(messages[latest_index].content):
+            return "ASK_VISIT_PURPOSE"
+        return "UNRESOLVED"
+    if not requests_visit(messages[latest_index].content):
+        return None
+    # 방문 의사만으로 모델이 점검·수리를 확정하지 못하게 한다.
+    # 최신 고객의 작업 요청을 우선하며 AI의 선택지 문구는 근거로 쓰지 않는다.
+    for message in reversed(messages[: latest_index + 1]):
+        if message.sender == "OWNER":
+            break
+        text = re.sub(r"\s+", "", message.content)
+        if message.sender == "CUSTOMER" and _WORK_WORD.search(text):
+            if (
+                _is_single_work_request(text)
+                and category.status == "CONFIRMED"
+                and category.value is not None
+            ):
+                return None
+            break
+    return "ASK_VISIT_PURPOSE"
+
+
 def inspection_repair_followup(messages: list[Message]) -> WorkCategoryFollowup | None:
     """복수 요청의 확인은 한 번만 한다. 동의는 단일 작업 확정 대신 사람 확인으로 연결한다."""
     latest_index = next(
@@ -43,18 +113,7 @@ def inspection_repair_followup(messages: list[Message]) -> WorkCategoryFollowup 
         return None
 
     # 최신 고객이 한 작업으로 바꿨으면 이전 복수 요청을 다시 적용하지 않는다.
-    selection = re.sub(r"(?:점검|수리|누수|교체)(?:은|는|이|가)?(?:아니고|말고|아니라)", "", latest)
-    words = set(_WORK_WORD.findall(selection))
-    if (
-        len(words) == 1
-        and not _REJECTED_WORK.search(selection)
-        and not _UNSURE_WORK.search(latest)
-        and not _CONDITIONAL_REPAIR.search(latest)
-        and (
-            _WORK_REQUEST.search(latest)
-            or re.fullmatch(r"(?:점검|수리|누수|교체)(?:요)?[.!?]*", latest)
-        )
-    ):
+    if _is_single_work_request(latest):
         return None
 
     if (

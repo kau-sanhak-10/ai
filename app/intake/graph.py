@@ -46,9 +46,11 @@ from app.intake.rules import IntakeRules
 from app.intake.symptom_rules import GAS_LEAK_REASON, is_specific_symptom, reports_possible_gas_leak
 from app.intake.work_category_rules import (
     INSPECTION_REPAIR_QUESTION,
+    VISIT_PURPOSE_QUESTION,
     WorkCategoryFollowup,
     inspection_repair_followup,
     normalize_work_category,
+    visit_purpose_followup,
 )
 
 
@@ -175,7 +177,9 @@ def build_workflow(
             evidence=raw.intentEvidence,
             message_id=latest.messageId,
         )
-        followup = inspection_repair_followup(state["request"].messages)
+        followup = inspection_repair_followup(state["request"].messages) or visit_purpose_followup(
+            state["request"].messages, raw.workCategory
+        )
         return {
             "stage": "EXTRACT",
             "observations": raw.observations,
@@ -503,7 +507,7 @@ def build_workflow(
                     action="ESCALATE_TO_OWNER",
                     ruleReason="DONE",
                     targetFieldKeys=[],
-                    reason="점검 후 필요 시 수리하는 요청의 작업 판단은 사장님 확인 필요",
+                    reason="방문 또는 점검·수리 요청의 작업 판단은 사장님 확인 필요",
                 ),
             }
         return {"stage": "DECIDE", "nextAction": None}
@@ -659,12 +663,15 @@ def build_workflow(
         }
         if action.action == "ASK_MORE_INFO":
             if target == "work_category":
-                content = (
-                    INSPECTION_REPAIR_QUESTION
-                    if state.get("workCategoryFollowup") == "ASK_INSPECTION_REPAIR"
-                    else "어떤 작업을 원하시는지 알려주실 수 있을까요? (점검, 수리, 교체 등) "
-                    "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
-                )
+                if state.get("workCategoryFollowup") == "ASK_INSPECTION_REPAIR":
+                    content = INSPECTION_REPAIR_QUESTION
+                elif state.get("workCategoryFollowup") == "ASK_VISIT_PURPOSE":
+                    content = VISIT_PURPOSE_QUESTION
+                else:
+                    content = (
+                        "어떤 작업을 원하시는지 알려주실 수 있을까요? (점검, 수리, 교체 등) "
+                        "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
+                    )
             elif target == "symptom":
                 # 최초 질문을 제외한 횟수이므로 0부터 첫 보완 문구를 사용한다.
                 followup_count = state["request"].askCounts.get("symptom", -1)
