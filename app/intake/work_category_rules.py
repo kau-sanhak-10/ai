@@ -31,7 +31,7 @@ _AGREEMENT = re.compile(
     r"[.!?~。！？]*$|^(?:네|예|응|넵)[.!?~。！？]*$"
 )
 _UNSURE_WORK = re.compile(r"모르겠|잘모르|판단(?:하기|이)?어려")
-_WORK_REQUEST = re.compile(r"원해|원합|원하|받고싶|해주세요|해줘|부탁|진행")
+_WORK_REQUEST = re.compile(r"원해|원합|원하|받고싶|해주세요|해줘|부탁|요청|진행")
 _CONDITIONAL_REPAIR = re.compile(r"필요(?:하면|시)(?:에는)?수리")
 
 

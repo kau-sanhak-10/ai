@@ -122,7 +122,15 @@ def test_direct_consultation_still_has_priority_over_visit_clarification():
 
 
 @pytest.mark.parametrize("automatic", [True, False])
-@pytest.mark.parametrize("answer,category", [("수리요", "REPAIR"), ("점검을 원해요", "INSPECTION")])
+@pytest.mark.parametrize(
+    "answer,category",
+    [
+        ("수리요", "REPAIR"),
+        ("점검을 원해요", "INSPECTION"),
+        ("난방 수리 방문을 요청합니다.", "REPAIR"),
+        ("점검 방문을 요청합니다.", "INSPECTION"),
+    ],
+)
 def test_explicit_work_answer_uses_existing_booking_checks(automatic, answer, category):
     result = run(
         visit_request(answer, previous_question=VISIT_PURPOSE_QUESTION, automatic=automatic),
