@@ -65,7 +65,15 @@ def test_denied_cancelled_or_past_visit_does_not_get_visit_acknowledgement(text)
     assert result.reply.content != VISIT_PURPOSE_QUESTION
 
 
-@pytest.mark.parametrize("text", ["잘 모르겠어요", "잘 모르겠으니 와서 봐주세요"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "잘 모르겠어요",
+        "잘 모르겠으니 와서 봐주세요",
+        "모델명은 모르겠어요. 작업도 잘 모르겠으니 와서 봐주세요",
+        "모델명은 잘 모르겠고 수리인지 교체인지도 모르겠으니 사장님이 봐주세요",
+    ],
+)
 @pytest.mark.parametrize("automatic", [True, False])
 def test_uncertain_answer_to_visit_purpose_hands_off(text, automatic):
     # 사진 안내가 앞에 붙어도 직전 방문 목적 질문을 알아본다.
@@ -211,4 +219,117 @@ def test_fastapi_uses_visit_purpose_reply_when_model_guesses_a_work_category(mon
     assert result["reply"]["content"] == VISIT_PURPOSE_QUESTION
     assert result["nextAction"]["targetFieldKeys"] == ["work_category"]
     assert result["workCategory"] == {"value": None, "status": "UNCONFIRMED"}
+    sdk.converse.assert_called_once()
+
+
+@pytest.mark.parametrize("previous_question", [None, VISIT_PURPOSE_QUESTION])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "모델명은 잘 모르겠어요. 와서 점검해주세요.",
+        "제조사는 모르겠지만 사장님이 와서 점검해주세요.",
+        "와서 수리해주세요. 오류코드는 잘 모르겠어요.",
+        "모델명은 잘 모르겠지만 수리하러 와주세요.",
+    ],
+)
+def test_unknown_product_information_does_not_delegate_confirmed_work(previous_question, text):
+    category = "REPAIR" if "수리" in text else "INSPECTION"
+    assert (
+        normalize_customer_intent(
+            "ASK_OWNER",
+            text,
+            has_observations=True,
+            evidence=IntentEvidence(messageId=900, observedText=text),
+            message_id=900,
+        )
+        == "ANSWER"
+    )
+    result = run(
+        visit_request(text, previous_question=previous_question),
+        FakeProvider(work_category=category),
+    )
+    assert result.workCategory.value == category
+    assert result.nextAction.action == "CHECK_SCHEDULE"
+
+
+@pytest.mark.parametrize("person", ["", "사장님이 "])
+def test_cancelled_visit_delegation_does_not_request_owner(person):
+    text = f"잘 모르겠으니 {person}와서 봐주시는 건 취소해 주세요"
+    assert not requests_visit(text)
+    assert (
+        normalize_customer_intent(
+            "ASK_OWNER",
+            text,
+            has_observations=False,
+            evidence=IntentEvidence(messageId=900, observedText=text),
+            message_id=900,
+        )
+        == "OTHER"
+    )
+    result = run(visit_request(text), FakeProvider(work_category=None))
+    assert result.nextAction.action == "ASK_MORE_INFO"
+
+
+def test_separate_owner_contact_request_survives_cancelled_visit():
+    text = "잘 모르겠으니 와서 봐주시는 건 취소해 주세요. 대신 사장님과 통화하고 싶어요."
+    result = run(visit_request(text), FakeProvider(work_category=None))
+    assert result.intent == "ASK_OWNER"
+    assert result.nextAction.action == "ESCALATE_TO_OWNER"
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+@pytest.mark.parametrize("previous_question", [None, VISIT_PURPOSE_QUESTION])
+@pytest.mark.parametrize(
+    "text,category",
+    [
+        ("수리하러 와주세요", "REPAIR"),
+        ("점검하러 와주세요", "INSPECTION"),
+        ("배관에서 물이 새서 누수 수리 방문을 요청합니다.", "LEAK"),
+    ],
+)
+def test_clear_visit_work_preserves_category_and_booking_checks(
+    automatic, previous_question, text, category
+):
+    req = visit_request(text, previous_question=previous_question, automatic=automatic)
+    req.business.activeWorkCategories.append("LEAK")
+    result = run(req, FakeProvider(work_category=category))
+    assert result.workCategory.value == category
+    assert result.workCategory.status == "CONFIRMED"
+    assert result.nextAction.action == ("CHECK_SCHEDULE" if automatic else "ESCALATE_TO_OWNER")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "수리하러 와주지 마세요",
+        "수리를 원하지 않아요. 방문만 원해요",
+        "누수 수리나 점검을 원해요",
+        "수리를 해야 하는지는 모르겠어요. 와주세요",
+    ],
+)
+def test_refusals_and_multiple_choices_remain_unconfirmed(text):
+    result = run(
+        visit_request(text, previous_question=VISIT_PURPOSE_QUESTION),
+        FakeProvider(work_category="REPAIR"),
+    )
+    assert result.workCategory.status == "UNCONFIRMED"
+    assert result.nextAction.action != "CHECK_SCHEDULE"
+
+
+def test_api_extracts_work_despite_missing_model_name(monkeypatch):
+    monkeypatch.setenv("INTERNAL_KEY", "unit-test-internal")
+    monkeypatch.setenv("BEDROCK_MODEL_ID", "unit-test-model")
+    sdk = sdk_client(
+        ModelOutput(workCategory=CategoryDecision(value="INSPECTION", status="CONFIRMED"))
+    )
+    with patch("boto3.session.Session", return_value=sdk_session(sdk)):
+        response = TestClient(create_app()).post(
+            "/internal/v1/inquiries/analyze",
+            headers={"X-Internal-Key": "unit-test-internal"},
+            json=visit_request("모델명은 잘 모르겠어요. 와서 점검해주세요.").model_dump(
+                mode="json"
+            ),
+        )
+    assert response.status_code == 200
+    assert response.json()["result"]["nextAction"]["action"] == "CHECK_SCHEDULE"
     sdk.converse.assert_called_once()

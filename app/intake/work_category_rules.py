@@ -4,7 +4,7 @@ import re
 from typing import Literal
 
 from app.intake.contracts import CategoryDecision, Message
-from app.intake.intent_rules import requests_visit
+from app.intake.intent_rules import has_work_uncertainty, requests_visit
 
 INSPECTION_REPAIR_QUESTION = (
     "먼저 상태를 점검받고 필요하면 수리하는 방향을 원하시나요? "
@@ -30,18 +30,19 @@ _AGREEMENT = re.compile(
     r"(?:그렇다|그렇습니다|그래요|그렇게해주세요|그렇게할게요|맞아요|맞습니다|좋아요)"
     r"[.!?~。！？]*$|^(?:네|예|응|넵)[.!?~。！？]*$"
 )
-_UNSURE_WORK = re.compile(r"모르겠|잘모르|판단(?:하기|이)?어려")
-_WORK_REQUEST = re.compile(r"원해|원합|원하|받고싶|해주세요|해줘|부탁|요청|진행")
+_WORK_REQUEST = re.compile(r"원해|원합|원하|받고싶|해주세요|해줘|부탁|요청|진행|와주세요|와줘")
 _CONDITIONAL_REPAIR = re.compile(r"필요(?:하면|시)(?:에는)?수리")
 
 
 def _is_single_work_request(text: str) -> bool:
     selection = re.sub(r"(?:점검|수리|누수|교체)(?:은|는|이|가)?(?:아니고|말고|아니라)", "", text)
+    # '누수 수리'는 LEAK 한 작업이며, '누수 수리나 점검'은 여전히 복수 선택이다.
+    selection = selection.replace("누수수리", "누수")
     return bool(
         len(set(_WORK_WORD.findall(selection))) == 1
         and not _REJECTED_WORK.search(selection)
         and not re.search(r"취소|싫|싶지않|싶진않", text)
-        and not _UNSURE_WORK.search(text)
+        and not has_work_uncertainty(text)
         and not _CONDITIONAL_REPAIR.search(text)
         and (
             _WORK_REQUEST.search(text)
@@ -74,7 +75,7 @@ def visit_purpose_followup(
             return None
         if _REJECTED_WORK.search(latest) or re.search(r"취소|싫", latest):
             return "UNRESOLVED"
-        if _UNSURE_WORK.search(latest):
+        if has_work_uncertainty(latest):
             return "OWNER_CHECK"
         if _AGREEMENT.fullmatch(latest) or requests_visit(messages[latest_index].content):
             return "ASK_VISIT_PURPOSE"
@@ -123,7 +124,7 @@ def inspection_repair_followup(messages: list[Message]) -> WorkCategoryFollowup 
     ):
         if (
             _AGREEMENT.fullmatch(latest)
-            or _UNSURE_WORK.search(latest)
+            or has_work_uncertainty(latest)
             or (_CONDITIONAL_REPAIR.search(latest) and not _REJECTED_WORK.search(latest))
         ):
             return "OWNER_CHECK"

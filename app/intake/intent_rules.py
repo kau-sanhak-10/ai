@@ -33,10 +33,25 @@ _OWNER_TOPIC = re.compile(r"사장님|담당자|상담원|직원|사람|직접")
 _CONTACT_ACTION = re.compile(r"연결|상담|통화|대화|얘기|이야기|바꿔|바꾸어|전화(?!번호)")
 _CALLBACK_TOPIC = re.compile(r"전화(?!번호)|연락(?!처|번호)|회신|콜백")
 _WORK_UNCERTAINTY = re.compile(r"잘모르|모르겠|판단(?:하기|이)?어려")
+_UNCERTAINTY_TOPIC = re.compile(
+    r"(?P<reference>모델명|모델|제조사|브랜드|제품명|오류코드|에러코드|보일러종류|연식)|"
+    r"(?P<work>작업|점검|수리|교체|누수)"
+)
 _REVIEW_PERSON = re.compile(r"사장님|담당자|기사님|전문가")
 _REVIEW_ACTION = re.compile(r"확인|판단|봐주|봐줘|보아주|살펴|점검")
 _VISIT_ACTION = re.compile(r"방문|와서|와주|와줘|오셔서")
 _VISIT_CANCELLATION = re.compile(r"취소|오지마|오지말|오시지마|오시지말")
+
+
+def has_work_uncertainty(message: str) -> bool:
+    """참고정보를 모르는 설명과 작업 판단을 못 하는 설명을 구분한다."""
+    for clause in _CLAUSE_BREAK.split(re.sub(r"\s+", "", message)):
+        for uncertainty in _WORK_UNCERTAINTY.finditer(clause):
+            topics = list(_UNCERTAINTY_TOPIC.finditer(clause[: uncertainty.start()]))
+            # 대상이 생략된 '잘 모르겠어요'는 작업 질문에 대한 답일 수 있다.
+            if not topics or topics[-1].lastgroup == "work":
+                return True
+    return False
 
 
 def _is_request(clause: str, intent: str, *, latest_message: str) -> bool:
@@ -51,7 +66,8 @@ def _is_request(clause: str, intent: str, *, latest_message: str) -> bool:
             return True
         # 방문·수리 요청 자체와 구분한다. 같은 최신 메시지에서 판단을 사람에게 맡길 때만 이관한다.
         return bool(
-            _WORK_UNCERTAINTY.search(re.sub(r"\s+", "", latest_message))
+            has_work_uncertainty(latest_message)
+            and not _VISIT_CANCELLATION.search(compact)
             and (_REVIEW_PERSON.search(compact) or _VISIT_ACTION.search(compact))
             and _REVIEW_ACTION.search(compact)
         )
