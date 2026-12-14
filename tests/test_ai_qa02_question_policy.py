@@ -122,15 +122,14 @@ def test_work_category_replies_follow_saved_counts_until_handoff():
 
 @pytest.mark.parametrize("count", [0, 1])
 def test_other_field_counts_do_not_change_initial_work_category_question(count):
+    initial = run(payload(), FakeProvider(text_facts=[symptom()], work_category=None))
     result = run(
         payload(ask_counts={"symptom": count, "model": count}),
         FakeProvider(text_facts=[symptom()], work_category=None),
     )
-    assert result.nextAction.targetFieldKeys == ["work_category"]
-    assert result.reply.content == (
-        "어떤 작업을 원하시는지 알려주실 수 있을까요? (점검, 수리, 교체 등) "
-        "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
-    )
+    assert initial.nextAction.targetFieldKeys == ["work_category"]
+    assert result.nextAction.targetFieldKeys == initial.nextAction.targetFieldKeys
+    assert result.reply.content == initial.reply.content
 
 
 @pytest.mark.parametrize("reason", ["auto_booking_off", "work_category", "manufacturer"])

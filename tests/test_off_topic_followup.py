@@ -118,11 +118,19 @@ def test_contextual_replies_are_not_blocked_even_if_model_misclassifies_them(tex
     assert not is_off_topic(req, provider.extract_message(req.messages))
 
 
-@pytest.mark.parametrize("text", ["수리요", "점검을 원해요", "피자도 좋지만 보일러 수리해주세요"])
-def test_confirmed_work_request_is_processed_even_with_an_off_topic_prediction(text):
+@pytest.mark.parametrize(
+    "text, category",
+    [
+        ("수리요", "REPAIR"),
+        ("점검을 원해요", "INSPECTION"),
+        ("피자도 좋지만 보일러 수리해주세요", "REPAIR"),
+    ],
+)
+def test_confirmed_work_request_is_processed_even_with_an_off_topic_prediction(text, category):
     req = chat(("AI", WORK_CATEGORY_QUESTION), ("CUSTOMER", text))
-    result = run(req, OffTopicProvider(evidence_for(req), work_category="REPAIR"))
+    result = run(req, OffTopicProvider(evidence_for(req), work_category=category))
     assert result.nextAction.action == "CHECK_SCHEDULE"
+    assert result.workCategory.value == category
     assert result.nextAction.reason != OFF_TOPIC_REASON
 
 
