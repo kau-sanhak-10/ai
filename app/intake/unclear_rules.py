@@ -15,6 +15,7 @@ from app.intake.work_category_rules import (
     INSPECTION_SUGGESTION_REASK,
     WORK_CATEGORY_REASK,
     is_inspection_suggestion,
+    is_short_yes_or_no,
     is_work_category_question,
 )
 
@@ -41,7 +42,7 @@ _MEANINGFUL = re.compile(r"모르|몰라|모름|네$|예$|응$|아니|아뇨")
 
 def is_unclear_reply(text: str) -> bool:
     compact = re.sub(r"\s+", "", text)
-    if not compact or _MEANINGFUL.search(compact):
+    if not compact or _MEANINGFUL.search(compact) or is_short_yes_or_no(compact):
         return False
     return bool(_UNCLEAR.fullmatch(compact))
 

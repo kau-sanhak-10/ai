@@ -64,7 +64,11 @@ _AGREEMENT = re.compile(
     r"^(?:(?:네|예|응|넵)[,，]?)?"
     r"(?:그렇다|그렇습니다|그래요|그렇게해주세요|그렇게할게요|맞아요|맞습니다|좋아요)"
     r"[.!?~。！？]*$|^(?:네|예|응|넵)[.!?~。！？]*$"
+    # 채팅 줄임말 동의: 'ㅇㅇ', 'ㅇㅋ'
+    r"|^(?:ㅇㅇ+|ㅇㅋ+|오키|오케이)[.!~]*$"
 )
+# 채팅 줄임말 거절: 'ㄴㄴ'
+_SHORT_REFUSAL = re.compile(r"(?:ㄴㄴ+|노노)[.!~]*")
 _WORK_REQUEST = re.compile(
     r"원해|원합|원하|받고싶|해주세요|해줘|부탁|요청|진행|와주(?:세요|실)|와줘"
 )
@@ -117,6 +121,12 @@ def is_inspection_suggestion(content: str) -> bool:
     return content.endswith(_SUGGESTIONS)
 
 
+def is_short_yes_or_no(text: str) -> bool:
+    """'ㅇㅇ·ㅇㅋ·ㄴㄴ'처럼 자음만 써도 뜻이 있는 동의·거절인지 본다."""
+    text = re.sub(r"\s+", "", text)
+    return bool(re.fullmatch(r"(?:ㅇㅇ+|ㅇㅋ+)[.!~]*", text) or _SHORT_REFUSAL.fullmatch(text))
+
+
 def _accepts(text: str) -> bool:
     # '네?'는 되묻는 말이므로 동의로 보지 않는다.
     return bool(_AGREEMENT.fullmatch(text)) and not re.search(r"[?？]$", text)
@@ -149,6 +159,7 @@ def inspection_suggestion_followup(messages: list[Message]) -> WorkCategoryFollo
         if (
             doesnt_know_work(latest)
             or _REJECTED_WORK.search(latest)
+            or _SHORT_REFUSAL.fullmatch(latest)
             or re.search(r"^(?:아니|아뇨|싫)|취소", latest)
         ):
             return "OWNER_CHECK"

@@ -212,6 +212,13 @@ def build_workflow(
             or inspection_repair_followup(messages)
             or visit_purpose_followup(messages, raw.workCategory)
         )
+        if (
+            followup == "SUGGEST_INSPECTION"
+            and "INSPECTION" not in state["request"].business.activeWorkCategories
+        ):
+            # 점검을 하지 않는 업체에는 제안하지 않는다. 제안 뒤 '네'가 곧바로 제공 범위
+            # 밖으로 넘어가지 않도록 처음부터 사장님이 작업을 정하게 한다.
+            followup = "OWNER_CHECK"
         if followup == "INSPECTION_ACCEPTED":
             # 점검 제안에 고객이 동의함: 모델이 대화를 다시 읽어 놓쳐도 점검으로 유지한다.
             category = CategoryDecision(value="INSPECTION", status="CONFIRMED")

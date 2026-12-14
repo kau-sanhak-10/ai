@@ -254,3 +254,45 @@ def test_unclear_text_with_photo_is_left_to_photo_analysis():
     )
     result = run(req, FakeProvider(work_category=None))
     assert not result.reply.content.startswith(UNCLEAR_REPLY_PREFIX)
+
+
+@pytest.mark.parametrize("text", ["ㅇㅇ", "ㅇㅋ", "ㄴㄴ", "ㅇㅇㅇ", "ㅇㅋ!"])
+def test_chat_shorthand_yes_no_is_not_unclear(text):
+    assert not is_unclear_reply(text)
+
+
+@pytest.mark.parametrize("answer", ["ㅇㅇ", "ㅇㅋ"])
+def test_chat_shorthand_yes_accepts_suggestion(answer):
+    req = chat(
+        ("AI", INSPECTION_SUGGESTION),
+        ("CUSTOMER", answer),
+        ask_counts={"work_category": 1},
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.workCategory.value == "INSPECTION"
+    assert result.nextAction.action == "CHECK_SCHEDULE"
+
+
+def test_chat_shorthand_no_refuses_suggestion():
+    req = chat(
+        ("AI", INSPECTION_SUGGESTION),
+        ("CUSTOMER", "ㄴㄴ"),
+        ask_counts={"work_category": 1},
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.action == "ESCALATE_TO_OWNER"
+    assert result.reply.content == WORK_ESCALATION_REPLY
+
+
+@pytest.mark.parametrize("previous", [WORK_CATEGORY_QUESTION, WORK_CATEGORY_RETRY_QUESTIONS[0]])
+def test_business_without_inspection_gets_owner_check_instead_of_suggestion(previous):
+    req = chat(
+        ("AI", previous),
+        ("CUSTOMER", "몰라요"),
+        ask_counts={"work_category": 0},
+        categories=("REPAIR",),
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.action == "ESCALATE_TO_OWNER"
+    assert result.reply.content == WORK_ESCALATION_REPLY
+    assert result.reply.content != INSPECTION_SUGGESTION
