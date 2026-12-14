@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.intake.contracts import CategoryDecision, Message
+from app.intake.graph import WORK_ESCALATION_REPLY
 from app.intake.providers import ModelOutput
 from app.intake.work_category_rules import (
     INSPECTION_REPAIR_QUESTION,
@@ -81,10 +82,7 @@ def test_agreement_or_uncertainty_hands_off_even_if_model_picks_repair(automatic
     assert "작업 판단" in result.nextAction.reason
     assert result.workCategory.value is None
     assert result.workCategory.status == "UNCONFIRMED"
-    assert (
-        result.reply.content
-        == "사장님 확인이 필요한 내용입니다. 화면의 상담 연결 절차로 진행해 주세요."
-    )
+    assert result.reply.content == WORK_ESCALATION_REPLY
 
 
 @pytest.mark.parametrize("automatic", [False, True])
