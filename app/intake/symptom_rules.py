@@ -19,6 +19,15 @@ _ROOM_TEMPERATURE = re.compile(
     r"(?:전혀|계속|자꾸|갑자기|아예|잘|가끔|너무|거의|완전히|제대로|정상적으로)*"
     r"(?:안따뜻(?:해|하)|따뜻(?:해지|하)지않)"
 )
+# 화면 미표시는 관찰 가능한 증상이지만 전원 고장으로 단정하지 않는다.
+# 켜지-/꺼지-의 활용형까지 읽어 뒤의 부정·불확실성 표현을 검사한다.
+_DISPLAY_STATE = re.compile(
+    r"(?:화면|표시창|디스플레이|액정)"
+    r"(?:이|가|은|는|도|만|쪽|상태|에서|의|에)*"
+    r"(?:전혀|계속|자꾸|갑자기|아예|잘|가끔|거의|완전히|제대로|아무것도)*"
+    r"(?:안(?:나[오와옴옵온]|보[이여임입]|켜(?:졌|진|질|짐|지|져)?|들어|떠)|"
+    r"(?:나오|보이|켜지|들어오|표시되|뜨)지않|불작동|먹통|꺼(?:졌|진|질|짐|지|져))"
+)
 _OBSERVABLE = re.compile(
     r"(?:누수|물샘|누전|동파|과열|가스냄새|타는냄새|탄내)$|"
     r"(?:누수|소음|진동|냄새|연기|불꽃)(?:이|가|는|은|도|만)?"
@@ -91,6 +100,6 @@ def is_specific_symptom(value: str) -> bool:
         not _UNASSERTED_STATE.match(clause[match.end() :])
         for clause in re.split(r"[.!?。！？,，;；\n]+", compact)
         if clause
-        for pattern in (_TARGET_STATE, _ROOM_TEMPERATURE, _OBSERVABLE)
+        for pattern in (_TARGET_STATE, _ROOM_TEMPERATURE, _DISPLAY_STATE, _OBSERVABLE)
         for match in pattern.finditer(clause)
     )
