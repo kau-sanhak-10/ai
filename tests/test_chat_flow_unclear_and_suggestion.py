@@ -3,7 +3,12 @@
 import pytest
 
 from app.intake.contracts import Photo
-from app.intake.graph import AUTO_BOOKING_OFF_REPLY, WORK_ESCALATION_REPLY
+from app.intake.graph import (
+    AUTO_BOOKING_OFF_REPLY,
+    SCHEDULE_READY_REPLY,
+    SCHEDULE_REPEAT_REPLY,
+    WORK_ESCALATION_REPLY,
+)
 from app.intake.unclear_rules import (
     GENERAL_REASK,
     UNCLEAR_ESCALATION_REPLY,
@@ -296,3 +301,32 @@ def test_business_without_inspection_gets_owner_check_instead_of_suggestion(prev
     assert result.nextAction.action == "ESCALATE_TO_OWNER"
     assert result.reply.content == WORK_ESCALATION_REPLY
     assert result.reply.content != INSPECTION_SUGGESTION
+
+
+def test_schedule_ready_points_to_visit_screen():
+    req = chat(("AI", WORK_CATEGORY_QUESTION), ("CUSTOMER", "수리요"))
+    result = run(req, FakeProvider(work_category="REPAIR"))
+    assert result.nextAction.action == "CHECK_SCHEDULE"
+    assert result.reply.content == SCHEDULE_READY_REPLY
+
+
+@pytest.mark.parametrize(
+    "previous",
+    [
+        SCHEDULE_READY_REPLY,
+        SCHEDULE_REPEAT_REPLY,
+        "접수된 정보를 바탕으로 방문 가능한 시간을 확인해 주세요.",
+    ],
+)
+@pytest.mark.parametrize("answer", ["오늘 4시쯤 가능한가요", "?", "뭐소리야"])
+def test_schedule_reply_is_not_repeated_word_for_word(previous, answer):
+    req = chat(
+        ("AI", WORK_CATEGORY_QUESTION),
+        ("CUSTOMER", "수리요"),
+        ("AI", previous),
+        ("CUSTOMER", answer),
+        ask_counts={"work_category": 0},
+    )
+    result = run(req, FakeProvider(work_category="REPAIR"))
+    assert result.nextAction.action == "CHECK_SCHEDULE"
+    assert result.reply.content == SCHEDULE_REPEAT_REPLY

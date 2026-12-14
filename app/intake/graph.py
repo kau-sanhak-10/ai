@@ -80,6 +80,20 @@ WORK_ESCALATION_REPLY = (
 AUTO_BOOKING_OFF_REPLY = (
     "접수 내용을 사장님께 전달했어요. 방문 일정은 사장님이 확인 후 안내해 드려요."
 )
+SCHEDULE_READY_REPLY = (
+    "접수에 필요한 내용은 다 받았어요. 방문정보 입력 화면으로 넘어갈게요. "
+    "연락처와 주소를 남기시면 비어 있는 방문 시간을 고를 수 있어요."
+)
+SCHEDULE_REPEAT_REPLY = (
+    "방문 시간은 채팅으로 정하지 않아요. 오른쪽 위 '접수' 버튼에서 연락처와 주소를 남기시면 "
+    "비어 있는 시간 중에서 고를 수 있어요. 접수 내용을 바꾸고 싶으시면 말씀해 주세요."
+)
+# 이미 일정 안내를 했으면 같은 문장을 되풀이하지 않는다 (예전 문장 포함)
+_SCHEDULE_REPLIES = {
+    SCHEDULE_READY_REPLY,
+    SCHEDULE_REPEAT_REPLY,
+    "접수된 정보를 바탕으로 방문 가능한 시간을 확인해 주세요.",
+}
 OWNER_CHECK_REPLY = "이 부분은 사장님 확인이 필요해서 전달해 두었어요. 확인되면 안내해 드릴게요."
 
 
@@ -559,6 +573,8 @@ def build_workflow(
             latest is not None
             and is_unclear_reply(latest.content)
             and not any(photo.messageId == latest.messageId for photo in req.photos)
+            # 접수가 끝나 일정 안내를 한 뒤에는 다시 묻지 않고 일정 안내로 돌려보낸다
+            and not (previous is not None and previous.content in _SCHEDULE_REPLIES)
         ):
             if follows_unclear_reask(previous):
                 return {
@@ -786,7 +802,12 @@ def build_workflow(
         elif action.action == "REQUEST_IMAGE":
             content = "확인 가능한 제품 라벨이나 오류 표시창 사진을 첨부해 주실 수 있을까요?"
         elif action.action == "CHECK_SCHEDULE":
-            content = "접수된 정보를 바탕으로 방문 가능한 시간을 확인해 주세요."
+            _, previous = latest_customer_and_previous_reply(state["request"].messages)
+            content = (
+                SCHEDULE_REPEAT_REPLY
+                if previous is not None and previous.content in _SCHEDULE_REPLIES
+                else SCHEDULE_READY_REPLY
+            )
         elif action.action == "ESCALATE_TO_OWNER":
             if GAS_LEAK_REASON in state["safety"].reasons:
                 content = (
