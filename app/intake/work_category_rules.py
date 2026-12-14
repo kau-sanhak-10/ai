@@ -23,6 +23,10 @@ REPAIR_QUESTION = (
     "어떤 작업을 원하시나요? 수리가 필요하면 ‘수리’, "
     "판단하기 어려우면 ‘잘 모르겠어요’라고 답해 주세요."
 )
+REPAIR_SUGGESTION = (
+    "수리 방문이 가능한 시간을 찾아볼까요? "
+    "‘네’라고 하시면 일정을 알아보고, ‘아니요’라고 하시면 사장님께 확인을 부탁드릴게요."
+)
 WORK_CATEGORY_QUESTION = (
     "어떤 작업을 원하시는지 알려주실 수 있을까요? (점검, 수리, 교체 등) "
     "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
@@ -58,6 +62,7 @@ WorkCategoryFollowup = Literal[
     "ASK_VISIT_PURPOSE",
     "SUGGEST_INSPECTION",
     "INSPECTION_ACCEPTED",
+    "REPAIR_ACCEPTED",
     "OWNER_CHECK",
     "UNRESOLVED",
 ]
@@ -160,6 +165,16 @@ def inspection_suggestion_followup(messages: list[Message]) -> WorkCategoryFollo
     )
     if previous_reply is None or previous_reply.sender == "OWNER":
         return None
+    if previous_reply.content.endswith(REPAIR_SUGGESTION):
+        if _accepts(latest) or re.fullmatch(r"수리(?:요|해주세요)?[.!]*", latest):
+            return "REPAIR_ACCEPTED"
+        if (
+            doesnt_know_work(latest)
+            or _SHORT_REFUSAL.fullmatch(latest)
+            or re.search(r"^(?:아니|아뇨|싫)|취소|사장님", latest)
+        ):
+            return "OWNER_CHECK"
+        return None
     if is_inspection_suggestion(previous_reply.content):
         if _is_single_work_request(latest):
             return None
@@ -187,6 +202,11 @@ def inspection_suggestion_followup(messages: list[Message]) -> WorkCategoryFollo
             if _WORK_WORD.search(text) or doesnt_know_work(text):
                 return None
             continue
+        if message.content.endswith(REPAIR_SUGGESTION):
+            answer = messages[i + 1]
+            if answer.sender == "CUSTOMER" and _accepts(re.sub(r"\s+", "", answer.content)):
+                return "REPAIR_ACCEPTED"
+            return None
         if is_inspection_suggestion(message.content):
             answer = next((m for m in messages[i + 1 :] if m.sender == "CUSTOMER"), None)
             accepted = answer is not None and _accepts(re.sub(r"\s+", "", answer.content))
@@ -277,7 +297,7 @@ def inspection_repair_followup(messages: list[Message]) -> WorkCategoryFollowup 
     if (
         previous_reply is not None
         and previous_reply.sender == "AI"
-        and previous_reply.content.strip() == INSPECTION_REPAIR_QUESTION
+        and previous_reply.content.strip().endswith(INSPECTION_REPAIR_QUESTION)
     ):
         if (
             _AGREEMENT.fullmatch(latest)
@@ -300,7 +320,7 @@ def inspection_repair_followup(messages: list[Message]) -> WorkCategoryFollowup 
         text = re.sub(r"\s+", "", message.content)
         if _INSPECTION_REPAIR.search(text) and not _REJECTED_WORK.search(text):
             asked = any(
-                m.sender == "AI" and m.content.strip() == INSPECTION_REPAIR_QUESTION
+                m.sender == "AI" and m.content.strip().endswith(INSPECTION_REPAIR_QUESTION)
                 for m in messages[i + 1 : latest_index]
             )
             return "UNRESOLVED" if asked else "ASK_INSPECTION_REPAIR"
