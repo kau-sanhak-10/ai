@@ -49,6 +49,15 @@ CONFIRMED는 고객이 원하는 작업 종류가 확인되었다는 뜻입니�
 "배관에서 물이 새서 누수 수리를 원해요"처럼 누수 처리를 명시적으로 요청하면 LEAK/CONFIRMED입니다.
 고객이 직접 상담을 요청하면 ASK_OWNER, 회신을 요청하면 CALLBACK, 예약을 원하면 BOOK,
 질문에 답변하거나 정보를 제공하면 ANSWER, 그 외는 OTHER입니다.
+최신 고객 발화가 보일러 증상·제품·작업·방문·예약·접수 질문에 대한 답인지 문맥으로 판단하세요.
+최신 발화 전체가 접수와 무관하면 offTopicEvidence에 최신 messageId와 발화 전체 원문을 넣으세요.
+예: 작업 유형 질문 뒤의 "똥", "넌 이름이 뭐냐", "피자 추천해줘"는 접수와 무관합니다.
+보일러라는 단어가 없어도 "방이 추워요", "어제부터요", "내일 오후", "네", "몰라요",
+모델명·오류코드·사진 설명처럼 앞 질문에 답하거나 접수에 필요한 내용이면 무관하지 않습니다.
+관련 내용과 다른 이야기가 섞였거나, 인사·감사·이해하지 못해 되묻는 답이면 무관하지 않습니다.
+안전 신고·사장님 연결·전화 회신 요청도 접수 관련 내용입니다.
+관련 있는 답변이나 판단이 불확실한 경우 offTopicEvidence는 null입니다.
+과거 고객 발화나 AI 질문을 최신 발화의 무관 판정 근거로 사용하지 마세요.
 ASK_OWNER/CALLBACK이면 최신 고객 메시지의 실제 요청 문구를 intentEvidence에 반환하세요.
 intentEvidence.messageId는 해당 최신 메시지 ID, observedText는 원문 그대로의 요청 문구입니다.
 "전화 좀 주실 수 있나요"는 CALLBACK, "사장님 바꿔주세요"는 ASK_OWNER입니다.
@@ -105,6 +114,9 @@ class ModelOutput(BaseModel):
     values: list[ExtractedValue] = Field(default_factory=list)
     intent: str = "OTHER"
     intentEvidence: IntentEvidence | None = None
+    offTopicEvidence: IntentEvidence | None = Field(
+        default=None, description="최신 고객 발화 전체가 보일러 접수와 무관할 때만 전체 원문과 ID"
+    )
     workCategory: CategoryDecision = Field(
         default_factory=lambda: CategoryDecision(value=None, status="UNCONFIRMED")
     )
@@ -207,6 +219,7 @@ class StructuredExtractionProvider:
             observations=observations,
             intent=intent,
             intentEvidence=output.intentEvidence,
+            offTopicEvidence=output.offTopicEvidence,
             workCategory=output.workCategory,
             safety=output.safety,
         )

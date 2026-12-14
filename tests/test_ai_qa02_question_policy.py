@@ -24,7 +24,8 @@ def test_symptom_replies_follow_saved_question_counts_until_handoff():
             "보일러가 고장 났어요. 수리받고 싶어요",
             {},
             "ASK_MORE_INFO",
-            "난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?",
+            "난방, 온수, 전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?\n"
+            "가능하시다면 보일러 본체(모델명 스티커)와 조절기 사진도 함께 보내주세요.",
         ),
         (
             "구체적인 증상은 잘 모르겠어요",
@@ -64,7 +65,8 @@ def test_other_field_counts_do_not_change_initial_symptom_question(count):
     result = run(payload(ask_counts={"model": count}), FakeProvider())
     assert result.nextAction.targetFieldKeys == ["symptom"]
     assert result.reply.content == (
-        "난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?"
+        "난방, 온수, 전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?\n"
+        "가능하시다면 보일러 본체(모델명 스티커)와 조절기 사진도 함께 보내주세요."
     )
 
 

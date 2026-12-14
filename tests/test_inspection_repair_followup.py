@@ -220,7 +220,7 @@ def test_fastapi_confirmation_then_yes_hands_off_without_a_second_model_call(
     assert result["inputVersion"] == req.inputVersion
     assert result["requestId"] == req.requestId
     assert result["ruleVersion"] == "rules-ai05-v5"
-    assert result["promptVersion"] == "intake-ai05-v5"
+    assert result["promptVersion"] == "intake-ai05-v6"
     assert result["usage"]["inputTokens"] == 0
     assert result["usage"]["outputTokens"] == 0
     sdk.converse.assert_called_once()

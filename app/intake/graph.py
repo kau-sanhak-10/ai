@@ -41,6 +41,12 @@ from app.intake.contracts import (
     Usage,
 )
 from app.intake.intent_rules import intent_evidence_supports, normalize_customer_intent
+from app.intake.off_topic_rules import (
+    OFF_TOPIC_REASON,
+    OFF_TOPIC_REPLY,
+    is_off_topic,
+    redirect_question,
+)
 from app.intake.providers import AsyncExtractionProvider, ExtractionProvider
 from app.intake.rules import IntakeRules
 from app.intake.symptom_rules import GAS_LEAK_REASON, is_specific_symptom, reports_possible_gas_leak
@@ -103,6 +109,7 @@ class IntakeState(TypedDict, total=False):
     observations: Annotated[list[RawObservation], operator.add]
     intent: str
     intentEvidence: IntentEvidence | None
+    offTopic: bool
     analyzedPhotoIds: list[int]
     photoGuidance: list[PhotoGuidance]
     workCategory: CategoryDecision
@@ -244,6 +251,7 @@ def build_workflow(
             "stage": "EXTRACT",
             "observations": raw.observations,
             "intent": intent,
+            "offTopic": is_off_topic(state["request"], raw),
             "intentEvidence": raw.intentEvidence
             if intent in {"ASK_OWNER", "CALLBACK"}
             and raw.intent == intent
@@ -558,6 +566,16 @@ def build_workflow(
                     reason="고객이 직접 연결 또는 회신을 요청함",
                 ),
             }
+        if state.get("offTopic"):
+            return {
+                "stage": "DECIDE",
+                "nextAction": NextAction(
+                    action="ASK_MORE_INFO",
+                    ruleReason="MISSING_FIELD",
+                    targetFieldKeys=[],
+                    reason=OFF_TOPIC_REASON,
+                ),
+            }
         if state.get("workCategoryFollowup") == "OWNER_CHECK":
             return {
                 "stage": "DECIDE",
@@ -755,9 +773,12 @@ def build_workflow(
             "model": "보일러 본체 모델명",
             "boiler_type": "보일러 종류",
             "error_code": "오류코드",
-            "symptom": "난방·온수·전원 중 어떤 부분이 작동하지 않는지",
+            "symptom": "난방, 온수, 전원 중 어떤 부분이 작동하지 않는지",
         }
-        if action.action == "ASK_MORE_INFO" and action.reason == UNCLEAR_REASK_REASON:
+        if action.action == "ASK_MORE_INFO" and action.reason == OFF_TOPIC_REASON:
+            _, previous = latest_customer_and_previous_reply(state["request"].messages)
+            content = f"{OFF_TOPIC_REPLY}\n\n{redirect_question(previous)}"
+        elif action.action == "ASK_MORE_INFO" and action.reason == UNCLEAR_REASK_REASON:
             _, previous = latest_customer_and_previous_reply(state["request"].messages)
             content = f"{UNCLEAR_REPLY_PREFIX} {reask_question(previous)}"
         elif action.action == "ASK_MORE_INFO":
@@ -793,7 +814,12 @@ def build_workflow(
                     content = (
                         "어디에서 물이 새는지 등 누수 증상을 알려주실 수 있을까요?"
                         if state["workCategory"].value == "LEAK"
-                        else "난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?"
+                        else (
+                            "난방, 온수, 전원 중 어떤 부분이 작동하지 않는지 "
+                            "알려주실 수 있을까요?\n"
+                            "가능하시다면 보일러 본체(모델명 스티커)와 "
+                            "조절기 사진도 함께 보내주세요."
+                        )
                     )
             elif target:
                 content = f"{labels.get(target, target)}을(를) 확인해 주실 수 있을까요?"
