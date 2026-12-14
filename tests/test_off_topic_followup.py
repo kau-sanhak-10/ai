@@ -6,11 +6,16 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.intake.contracts import ExistingField, IntentEvidence, Message, Photo
-from app.intake.graph import effective_fields
+from app.intake.graph import SCHEDULE_READY_REPLY, SCHEDULE_REPEAT_REPLY, effective_fields
 from app.intake.off_topic_rules import OFF_TOPIC_REASON, OFF_TOPIC_REPLY, is_off_topic
 from app.intake.providers import ModelOutput
 from app.intake.unclear_rules import GENERAL_REASK
-from app.intake.work_category_rules import INSPECTION_SUGGESTION, WORK_CATEGORY_QUESTION
+from app.intake.work_category_rules import (
+    INSPECTION_REPAIR_QUESTION,
+    INSPECTION_SUGGESTION,
+    WORK_CATEGORY_QUESTION,
+    inspection_repair_followup,
+)
 from app.main import create_app
 from simulate_ilro_multiturn import SimulatedSpring
 from tests.bedrock_fakes import sdk_client, sdk_session
@@ -136,19 +141,116 @@ def test_confirmed_work_request_is_processed_even_with_an_off_topic_prediction(t
 
 @pytest.mark.parametrize("case", ["missing", "old_message", "partial", "invented"])
 def test_only_evidence_for_the_entire_latest_message_can_trigger_redirect(case):
+    text = "저녁 메뉴로 피자 추천해줘"
     req = chat(
-        ("CUSTOMER", "피자 추천해줘"),
+        ("CUSTOMER", text),
         ("AI", WORK_CATEGORY_QUESTION),
-        ("CUSTOMER", "난방은 안 되고 피자 추천해줘"),
+        ("CUSTOMER", text),
     )
     evidence = {
         "missing": None,
-        "old_message": IntentEvidence(messageId=100, observedText="피자 추천해줘"),
+        "old_message": IntentEvidence(messageId=100, observedText=text),
         "partial": IntentEvidence(messageId=102, observedText="피자 추천해줘"),
         "invented": IntentEvidence(messageId=102, observedText="없는 원문"),
     }[case]
+    valid = run(req, OffTopicProvider(evidence_for(req), work_category=None))
+    assert valid.nextAction.reason == OFF_TOPIC_REASON
+    assert valid.reply.content == f"{OFF_TOPIC_REPLY}\n\n{WORK_CATEGORY_QUESTION}"
     result = run(req, OffTopicProvider(evidence, work_category=None))
     assert result.nextAction.reason != OFF_TOPIC_REASON
+
+
+def test_mixed_symptom_message_is_not_redirected_even_with_full_matching_evidence():
+    req = chat(("AI", WORK_CATEGORY_QUESTION), ("CUSTOMER", "난방은 안 되고 피자 추천해줘"))
+    result = run(req, OffTopicProvider(evidence_for(req), work_category=None))
+    assert result.nextAction.reason != OFF_TOPIC_REASON
+    assert OFF_TOPIC_REPLY not in result.reply.content
+
+
+@pytest.mark.parametrize(
+    "schedule_reply",
+    [
+        SCHEDULE_READY_REPLY,
+        SCHEDULE_REPEAT_REPLY,
+        "접수된 정보를 바탕으로 방문 가능한 시간을 확인해 주세요.",
+    ],
+)
+@pytest.mark.parametrize("photo_prefix", ["", "사진의 제품 라벨 일부를 읽지 못했어요.\n\n"])
+@pytest.mark.parametrize("answer", ["뭐요", "내일 오후"])
+def test_redirected_schedule_guidance_stays_in_schedule_flow(schedule_reply, photo_prefix, answer):
+    req = chat(
+        ("CUSTOMER", "수리를 원해요"),
+        ("AI", photo_prefix + schedule_reply),
+        ("CUSTOMER", "피자 추천해줘"),
+    )
+    for unrelated in ("피자 추천해줘", "넌 이름이 뭐냐"):
+        req.messages[-1].content = unrelated
+        redirected = run(req, OffTopicProvider(evidence_for(req), work_category="REPAIR"))
+        assert redirected.nextAction.reason == OFF_TOPIC_REASON
+        assert redirected.reply.content == f"{OFF_TOPIC_REPLY}\n\n{schedule_reply}"
+        last_id = req.messages[-1].messageId
+        req.messages.extend(
+            [
+                Message(
+                    messageId=last_id + 1,
+                    sender="AI",
+                    content=redirected.reply.content,
+                    createdAt="2026-12-15",
+                ),
+                Message(
+                    messageId=last_id + 2, sender="CUSTOMER", content=answer, createdAt="2026-12-15"
+                ),
+            ]
+        )
+    result = run(req, FakeProvider(work_category="REPAIR"))
+    assert result.nextAction.action == "CHECK_SCHEDULE"
+    assert result.reply.content == SCHEDULE_REPEAT_REPLY
+
+
+@pytest.mark.parametrize(
+    "answer, category, action",
+    [
+        ("네", "REPAIR", "ESCALATE_TO_OWNER"),
+        ("수리요", "REPAIR", "CHECK_SCHEDULE"),
+        ("점검요", "INSPECTION", "CHECK_SCHEDULE"),
+    ],
+)
+def test_redirected_inspection_repair_question_keeps_agreement_and_corrections(
+    answer, category, action
+):
+    req = chat(
+        ("CUSTOMER", "점검이나 수리를 원해요"),
+        ("AI", INSPECTION_REPAIR_QUESTION),
+        ("CUSTOMER", "피자 추천해줘"),
+    )
+    redirected = run(req, OffTopicProvider(evidence_for(req), work_category=None))
+    assert redirected.reply.content == f"{OFF_TOPIC_REPLY}\n\n{INSPECTION_REPAIR_QUESTION}"
+    req.messages.extend(
+        [
+            Message(
+                messageId=103, sender="AI", content=redirected.reply.content, createdAt="2026-12-15"
+            ),
+            Message(messageId=104, sender="CUSTOMER", content=answer, createdAt="2026-12-15"),
+        ]
+    )
+    result = run(req, FakeProvider(work_category=category))
+    assert result.nextAction.action == action
+    if action == "CHECK_SCHEDULE":
+        assert result.workCategory.value == category
+    else:
+        assert result.workCategory.status == "UNCONFIRMED"
+        assert inspection_repair_followup(req.messages) == "OWNER_CHECK"
+
+
+def test_earlier_redirected_inspection_repair_question_is_not_asked_again():
+    req = chat(
+        ("CUSTOMER", "점검이나 수리를 원해요"),
+        ("AI", f"{OFF_TOPIC_REPLY}\n\n{INSPECTION_REPAIR_QUESTION}"),
+        ("CUSTOMER", "네"),
+        ("AI", "제품 사진도 있나요?"),
+        ("CUSTOMER", "아니요"),
+    )
+    assert inspection_repair_followup(req.messages) == "UNRESOLVED"
 
 
 def test_new_photo_is_processed_instead_of_redirecting_based_on_its_caption():

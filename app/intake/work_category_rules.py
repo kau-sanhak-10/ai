@@ -268,7 +268,7 @@ def inspection_repair_followup(messages: list[Message]) -> WorkCategoryFollowup 
     if (
         previous_reply is not None
         and previous_reply.sender == "AI"
-        and previous_reply.content.strip() == INSPECTION_REPAIR_QUESTION
+        and previous_reply.content.strip().endswith(INSPECTION_REPAIR_QUESTION)
     ):
         if (
             _AGREEMENT.fullmatch(latest)
@@ -291,7 +291,7 @@ def inspection_repair_followup(messages: list[Message]) -> WorkCategoryFollowup 
         text = re.sub(r"\s+", "", message.content)
         if _INSPECTION_REPAIR.search(text) and not _REJECTED_WORK.search(text):
             asked = any(
-                m.sender == "AI" and m.content.strip() == INSPECTION_REPAIR_QUESTION
+                m.sender == "AI" and m.content.strip().endswith(INSPECTION_REPAIR_QUESTION)
                 for m in messages[i + 1 : latest_index]
             )
             return "UNRESOLVED" if asked else "ASK_INSPECTION_REPAIR"
