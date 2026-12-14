@@ -82,7 +82,7 @@ def request(*, field="manufacturer", count=3, category_enabled=True, owner=False
                 {
                     "messageId": 900,
                     "sender": "CUSTOMER",
-                    "content": "경동나비엔 보일러인데 온수가 안 나와요.",
+                    "content": "경동나비엔 보일러인데 온수가 안 나와요. 수리 부탁해요.",
                     "createdAt": "2026-11-02",
                 }
             ],
