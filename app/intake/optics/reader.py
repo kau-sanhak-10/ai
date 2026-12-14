@@ -262,7 +262,9 @@ def _lcd_word(tokens, screen, *, beside_temperature=False):
     return box
 
 
-def _read_lcd_word(image, box, glyph, remaining):
+def _read_lcd_word(
+    image, box, glyph, remaining, *, pattern=r"A\d{1,2}|E\d{2,3}|\d{2,3}E", pads=(0.02, 0.12)
+):
     if not box or (remaining() or 0) < 3.0 or not getattr(glyph, "bank_recognizer", None):
         return None
     import numpy as np
@@ -273,18 +275,88 @@ def _read_lcd_word(image, box, glyph, remaining):
     first, second = glyph.stock.recognizer, glyph.bank_recognizer
     if first is second:
         return None
-    crops = [np.asarray(clipped(image, expand(box, pad))) for pad in (0.02, 0.12)]
+    crops = [np.asarray(clipped(image, expand(box, pad))) for pad in pads]
     if min(min(c.shape[:2]) for c in crops) < 6:
         return None
     words = optical_words(first, crops, minimum=0.90)
-    if (
-        not words[0]
-        or words[0] != words[1]
-        or not re.fullmatch(r"A\d{1,2}|E\d{2,3}|\d{2,3}E", words[0])
-    ):
+    if not words[0] or words[0] != words[1] or not re.fullmatch(pattern, words[0]):
         return None
     remaining()
-    return words[0] if optical_words(second, crops, minimum=0.90) == words else None
+    checks = optical_words(second, crops, minimum=0.90)
+    if checks == words:
+        return words[0]
+    # Some crops close the gap after a separately printed ER marker.
+    if words[0].startswith("ER ") and all(
+        w in {words[0], words[0].replace(" ", "")} for w in checks
+    ):
+        return words[0]
+    return None
+
+
+def _room_panel_code(image, tokens, screen, code, glyph, reader, remaining):
+    # On two-bank room controls the large right bank can be the setpoint.
+    # Never promote it over a smaller reading just because its OCR score wins.
+    if not any(t["text"].casefold() == "kotech" and t["score"] >= 0.90 for t in tokens):
+        return code
+    from .partial_lcd import clipped, expand
+
+    words = [t for t in tokens if t["complete"] and _inside(t["bbox"], screen)]
+    numbers = [t for t in words if t["score"] >= 0.6 and re.fullmatch(r"[0-9]{1,3}", t["text"])]
+    # If one bank was lost, the remaining bare digits could be a temperature.
+    if len(numbers) != 2 or (remaining() or 0) < 6:
+        return None
+    left, right = sorted(numbers, key=lambda t: t["bbox"][0])
+    if (
+        left["bbox"][2] >= right["bbox"][0]
+        or code not in {right["text"], left["text"]}
+        or not {"거실", "난방"}.issubset(t["text"] for t in words if t["score"] >= 0.9)
+    ):
+        return None
+    # Verify the setpoint caption in the higher-resolution screen crop. A
+    # second temperature reading is not an error, even if both numbers agree.
+    panel = _ocr_tokens(clipped(image, expand(screen, 0.12)), reader)
+    if not _separate_setpoint(panel, left["text"], right["text"]):
+        return None
+    # Keep both OCR crops tight: the adjacent bank begins immediately to the right.
+    value = _read_lcd_word(
+        image, left["bbox"], glyph, remaining, pattern=r"[0-9]{2,3}", pads=(0, 0.08)
+    )
+    return value if value == left["text"] else None
+
+
+def _separate_setpoint(panel, left, right):
+    clear = [t for t in panel if t["complete"] and t["score"] >= 0.6]
+    if any(re.search(r"실내|현재|온도|℃|°|C$", t["text"]) for t in clear if t["bbox"][0] < 0.4):
+        return False
+    labels = [t for t in clear if t["score"] >= 0.9 and t["text"] == "설정"]
+    values = [t for t in clear if t["score"] >= 0.9 and t["text"] == right]
+    if len(labels) != 1 or len(values) != 1 or left == right:
+        return False
+    a, b, c, d = values[0]["bbox"]
+    x, y, u, v = labels[0]["bbox"]
+    return (
+        a < (x + u) / 2 < c
+        and v < (b + d) / 2
+        and any(t["text"] == left and t["bbox"][2] < a for t in clear)
+        and any(t["text"] in {"C", "°C", "℃"} and t["bbox"][0] >= (a + c) / 2 for t in clear)
+    )
+
+
+def _closeup_row(tokens, screen):
+    x, y, u, v = screen
+    if (u - x) * (v - y) < 0.60:
+        return None
+    rows = []
+    for token in tokens:
+        a, b, c, d = token["bbox"]
+        if (
+            token["complete"]
+            and _inside(token["bbox"], screen)
+            and c - a >= (u - x) / 2
+            and d - b >= (v - y) / 4
+        ):
+            rows.append(token["bbox"])
+    return rows[0] if len(rows) == 1 else None
 
 
 class PhotoReader:
@@ -657,6 +729,13 @@ class PhotoReader:
                             ),
                         )
                     state, text = display_decision
+                    if state == "ERROR" and text and text.isdecimal():
+                        text = _room_panel_code(
+                            image, tokens, boxes[0], text, glyph_ocr, reader, remaining
+                        )
+                        if not text:
+                            result["display_text"] = None
+                        display_decision = ("ERROR", text) if text else ("UNKNOWN", None)
                     if (
                         contradicts_fault is not None
                         and state == "ERROR"
@@ -687,6 +766,22 @@ class PhotoReader:
         # Consider crop re-reading only after the common request deadline is measured on Dev.
         tokens = self._ocr_tokens(image, reader)
         remaining()
+        # Never substitute O for 0 by pattern alone. Re-read uncertain NR series
+        # print at native resolution and require both readers to agree.
+        for token in tokens:
+            raw = token["text"]
+            if 0.85 <= token["score"] < 0.95 and re.fullmatch(r"NR-[0-9]O[A-Z]", raw):
+                checked = _read_lcd_word(
+                    image,
+                    token["bbox"],
+                    glyph_ocr,
+                    remaining,
+                    pattern=r"NR-[0-9]{2}[A-Z]",
+                )
+                if checked and checked == raw.replace("O", "0", 1):
+                    token["text"] = checked
+                else:
+                    token["complete"] = False
         if targets:
             # A generic detector hit cannot override explicit appliance wording on that object.
             selected_text = " ".join(
@@ -795,6 +890,44 @@ class PhotoReader:
             and (remaining() or 0) >= 4
         ):
             controls = {t["text"].strip() for t in tokens if t["complete"] and t["score"] >= 0.90}
+            # A close-up can omit the housing. Require an explicit ER marker, not
+            # bare digits, on both native OCR reads and on the whole display.
+            if (
+                "외출" in controls
+                and learned_display is not None
+                and not NEGATIVE.search(" ".join(controls))
+            ):
+                screens = self._display_detections(image, learned_locator)
+                if (
+                    len(screens) == 1
+                    and screens[0]["class"] == "display"
+                    and screens[0]["score"] >= 0.6
+                ):
+                    screen = screens[0]["bbox"]
+                    word = _read_lcd_word(
+                        image,
+                        _closeup_row(tokens, screen),
+                        glyph_ocr,
+                        remaining,
+                        pattern=r"ER ?[0-9]{2,3}",
+                    )
+                    if word:
+                        state, detected = self.recognize_display(
+                            learned_display, image, screen, glyph_ocr
+                        )
+                        if (
+                            state == "ERROR"
+                            and detected
+                            and word.replace(" ", "") == detected.replace(" ", "")
+                        ):
+                            return {
+                                **result,
+                                "photo_type": "CONTROLLER",
+                                "display_text": word,
+                                "error_code": display_code(word),
+                                "note": None,
+                                "guidance": None,
+                            }
             if (
                 "온도" in controls
                 and controls.intersection({"방선택", "난방", "온수"})

@@ -13,7 +13,7 @@ from app.intake.optics.controller_route import _select
 from app.intake.optics.families import family_for, normalize, table
 from app.intake.optics.learned_display import display_code
 from app.intake.optics.normal_lamps import _inspection_digits, _small_panel
-from app.intake.optics.reader import PhotoReader, _lcd_word
+from app.intake.optics.reader import PhotoReader, _closeup_row, _lcd_word, _separate_setpoint
 from app.intake.optics.scope_output import install_scope_output
 from app.intake.vision_rules import MODEL_LABEL
 
@@ -46,6 +46,28 @@ def test_lcd_retry_needs_one_complete_word_and_separate_temperature_on_partial_s
     assert _lcd_word([word, dict(temp, text="E03")], screen) is None
     assert _lcd_word([dict(word, complete=False)], screen) is None
     assert _lcd_word([dict(word, bbox=(0.0, 0.1, 0.2, 0.6))], screen) is None
+
+
+def test_room_panel_must_distinguish_single_setting_from_actual_temperature():
+    left = dict(text="96", score=0.8, complete=True, bbox=(0.1, 0.2, 0.3, 0.5))
+    right = dict(left, text="25", score=0.99, bbox=(0.4, 0.25, 0.8, 0.8))
+    setting = dict(right, text="설정", bbox=(0.5, 0.24, 0.6, 0.35))
+    unit = dict(right, text="C", bbox=(0.8, 0.25, 0.9, 0.35))
+    panel = [left, right, setting, unit]
+    assert _separate_setpoint(panel, "96", "25")
+    assert not _separate_setpoint(panel, "25", "96")
+    assert not _separate_setpoint(panel[:-1], "96", "25")
+    assert not _separate_setpoint([*panel, dict(left, text="실내 온도")], "96", "25")
+    assert not _separate_setpoint([*panel, right], "96", "25")
+
+
+def test_closeup_retry_rejects_partial_or_multiple_rows_and_distant_screens():
+    screen = (0.02, 0.03, 0.98, 0.97)
+    row = dict(text="Fr GI", bbox=(0.1, 0.25, 0.9, 0.6), score=0.4, complete=True)
+    assert _closeup_row([row], screen) == row["bbox"]
+    assert _closeup_row([row, row], screen) is None
+    assert _closeup_row([dict(row, complete=False)], screen) is None
+    assert _closeup_row([row], (0.1, 0.2, 0.9, 0.7)) is None
 
 
 def test_nameplate_does_not_complete_an_unknown_model_from_a_near_match():
