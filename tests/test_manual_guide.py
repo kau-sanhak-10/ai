@@ -1,0 +1,217 @@
+"""3사 15모델 설명서 표로 오류코드·증상 안내: 연락 안내는 '사장님께 문의하세요.'로 통일."""
+
+import csv
+import re
+from pathlib import Path
+
+import pytest
+
+from app.intake.manual_guide import (
+    ASK_OWNER,
+    ask_owner_text,
+    error_code_guide,
+    model_key,
+    normalize_code,
+    symptom_guide,
+)
+from tests.test_intake_graph import FakeProvider, payload, run
+
+TABLE_DIR = Path(__file__).parents[1] / "app" / "intake" / "manual_guide"
+CONTACT_WORDS = re.compile(r"서비스센터|고객상담센터|A/?S|1588-|시공업자|시공업체|시공자|대리점")
+
+
+def field(key, value):
+    return {"fieldKey": key, "value": value, "source": "CUSTOMER", "status": "CONFIRMED"}
+
+
+def rows(name):
+    with (TABLE_DIR / name).open(encoding="utf-8-sig", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+@pytest.mark.parametrize(
+    ("code", "key"),
+    [("E003", "3"), ("03", "3"), ("E3", "3"), ("Er 03", "3"), ("E6 46", "646"), ("a5", "A5")],
+)
+def test_codes_on_screen_and_in_manual_share_a_key(code, key):
+    assert normalize_code(code) == key
+
+
+@pytest.mark.parametrize(
+    ("model", "manufacturer", "no"),
+    [
+        ("NCB353-22K", "KD_NAVIEN", "N1"),
+        ("나비엔 NCB353", None, "N1"),
+        ("NGB554-16K", "경동나비엔", "N5"),
+        ("트윈알파에코L11-20HFN", "귀뚜라미", "K2"),
+        ("거꾸로ECO콘덴싱 L20-15HFN", None, "K3"),
+        ("거꾸로 NEW 콘덴싱 P10-14HW", None, "K1"),
+        ("트윈알파-16H", None, "K4"),
+        ("거꾸로 In-20HS", None, "K5"),
+        ("DNC1-18D FO", "DAESUNG", "D2"),
+        ("DNC2-22D FO", "대성쎌틱", "D3"),
+        ("SSP N-20S FO", None, "D4"),
+        ("DQC-22N", None, "D5"),
+        ("DNB-20S", None, "D1"),
+    ],
+)
+def test_fifteen_models_find_their_manual(model, manufacturer, no):
+    assert model_key(model, manufacturer) == no
+
+
+@pytest.mark.parametrize(
+    ("model", "manufacturer"),
+    [("NCB353", "KITURAMI"), ("트윈알파 eco E11", None), ("NCB700", None), (None, None)],
+)
+def test_other_models_or_makers_get_no_guide(model, manufacturer):
+    assert model_key(model, manufacturer) is None
+    assert error_code_guide(manufacturer, model, "E003") is None
+
+
+def test_every_table_row_reads_without_service_center_contacts():
+    """모든 행의 뜻·조치를 고객 문장으로 바꾸면 연락처 안내가 남지 않는다."""
+    for row in rows("error_codes.csv"):
+        guide = error_code_guide(None, row["model"], row["error_code"])
+        assert guide is not None, row
+        assert not CONTACT_WORDS.search(guide.text), guide.text
+        assert guide.text.endswith(ASK_OWNER)
+    for row in rows("symptoms.csv"):
+        for col in ("check", "self_action"):
+            assert not CONTACT_WORDS.search(ask_owner_text(row[col])), row[col]
+
+
+def test_navien_keeps_customer_steps_then_asks_owner():
+    guide = error_code_guide("KD_NAVIEN", "NCB353-22K", "03")
+    assert guide is not None
+    assert guide.text.startswith("설명서를 보면 03 표시는 '불착화' 오류예요.")
+    assert "- LPG인 경우 가스가 없으면 새것으로 교환해 주세요." in guide.text
+    assert "- 보일러가 계속 가동되지 않을 경우 사장님께 문의하세요." in guide.text
+    assert "서비스센터" not in guide.text
+
+
+def test_code_without_customer_step_just_asks_owner():
+    guide = error_code_guide("DAESUNG", "DNC2-22D FO", "A6")
+    assert guide is not None
+    assert guide.text == f"설명서를 보면 A6 표시는 '점화 불량' 오류예요.\n{ASK_OWNER}"
+
+
+def test_contact_only_step_is_not_listed_as_a_step():
+    guide = error_code_guide("KITURAMI", "P10-14HW", "E6 46")
+    assert guide is not None
+    assert "먼저 이렇게 해 보세요" not in guide.text
+    assert guide.text.endswith(f"\n{ASK_OWNER}")
+
+
+@pytest.mark.parametrize(
+    ("maker", "model", "code", "names"),
+    [
+        ("KITURAMI", "트윈알파-16H", "34", ("직수 센서 이상", "안전차단")),
+        ("DAESUNG", "SSP N-20S FO", "A5", ("헛불 스위치 단선", "난방수 부족")),
+        ("KD_NAVIEN", "NGB554", "E302", ("저수압 이상(밀폐식)", "저수압(대기 차단식 모델)")),
+    ],
+)
+def test_manuals_that_disagree_show_both_names(maker, model, code, names):
+    guide = error_code_guide(maker, model, code)
+    assert guide is not None
+    quoted = " 또는 ".join(f"'{n}'" for n in names)
+    assert guide.text.startswith(f"설명서를 보면 {code} 표시는 {quoted}일 가능성이 있어요.")
+
+
+def test_on_off_is_not_split_into_two_steps():
+    guide = error_code_guide("DAESUNG", "DNB-20S FO", "A6")
+    assert guide is not None
+    assert "- 보일러 전원 ON/OFF 시에도 에러가 해제되지 않으면 사장님께 문의하세요." in guide.text
+
+
+def test_unknown_code_for_known_model_gets_no_guide():
+    assert error_code_guide("KD_NAVIEN", "NCB353", "E999") is None
+
+
+def test_symptom_lists_customer_checks_and_asks_owner_for_the_rest():
+    guide = symptom_guide("KD_NAVIEN", "NCB353", "난방이 안 돼요")
+    assert guide is not None
+    assert guide.text.startswith("설명서의 '난방이 되지 않아요' 항목에서 먼저 확인해 보세요.")
+    assert "- 각방밸브가 잠겨져 있지 않은가요? → 각방밸브를 열어 주세요." in guide.text
+    assert "- 난방배관 막힘 외 기타 → 사장님께 문의하세요." in guide.text
+    assert "서비스센터" not in guide.text
+
+
+def test_heating_symptom_does_not_pull_in_power_or_start_items():
+    guide = symptom_guide("DAESUNG", "DNC2-22D", "난방이 작동 안 해요")
+    assert guide is not None
+    assert "'방이 뜨겁지 않다'" in guide.text
+    assert "'점화가 되지 않는다'" not in guide.text
+
+
+def test_unrelated_symptom_gets_no_guide():
+    assert symptom_guide("KITURAMI", "P10-14HW", "이상한 냄새가 나요") is None
+
+
+def test_chat_reply_tells_symptom_and_fix_before_next_step():
+    req = payload(
+        fields=[
+            field("symptom", "난방이 안 돼요"),
+            field("manufacturer", "KD_NAVIEN"),
+            field("model", "NCB353-22K"),
+            field("error_code", "E003"),
+        ]
+    )
+    result = run(req, FakeProvider())
+    assert result.nextAction.action == "CHECK_SCHEDULE"
+    assert result.reply.content.startswith("설명서를 보면 E003 표시는 '불착화' 오류예요.")
+    assert "보일러가 계속 가동되지 않을 경우 사장님께 문의하세요." in result.reply.content
+    assert "방문정보 입력 화면" in result.reply.content
+    [interp] = result.interpretations
+    assert interp.kind == "ERROR_CODE_TABLE"
+    assert interp.reference["sources"] == "NCB353_user_manual_REV02_231129.pdf p.28"
+
+
+def test_chat_reply_uses_symptom_table_when_no_error_code():
+    req = payload(
+        fields=[field("symptom", "난방이 안 돼요"), field("model", "DNC2-22D FO")],
+    )
+    result = run(req, FakeProvider())
+    assert result.reply.content.startswith("설명서의 '방이 뜨겁지 않다' 항목에서")
+
+
+def test_guide_already_sent_is_not_repeated():
+    guide = error_code_guide("KD_NAVIEN", "NCB353-22K", "E003")
+    assert guide is not None
+    req = payload(
+        fields=[
+            field("symptom", "난방이 안 돼요"),
+            field("model", "NCB353-22K"),
+            field("error_code", "E003"),
+        ],
+        messages=[
+            {
+                "messageId": 1,
+                "sender": "AI",
+                "content": f"{guide.text}\n\n다음 질문",
+                "createdAt": "2026-12-15T10:00:00+09:00",
+            },
+            {
+                "messageId": 2,
+                "sender": "CUSTOMER",
+                "content": "해봤는데 그대로예요",
+                "createdAt": "2026-12-15T10:01:00+09:00",
+            },
+        ],
+    )
+    result = run(req, FakeProvider())
+    assert "불착화" not in result.reply.content
+    assert result.interpretations == []
+
+
+def test_no_guide_without_model():
+    req = payload(fields=[field("symptom", "난방이 안 돼요"), field("error_code", "E003")])
+    result = run(req, FakeProvider())
+    assert "설명서" not in result.reply.content
+    assert result.interpretations == []
+
+
+def test_exhaust_smell_is_kept_but_gas_smell_is_left_to_safety_reply():
+    exhaust = symptom_guide("KD_NAVIEN", "NCB353", "배기가스 냄새가 나요")
+    assert exhaust is not None
+    assert "'배기가스 냄새가 나요'" in exhaust.text
+    assert symptom_guide("KD_NAVIEN", "NCB353", "가스 냄새가 나요") is None

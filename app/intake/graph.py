@@ -41,6 +41,7 @@ from app.intake.contracts import (
     Usage,
 )
 from app.intake.intent_rules import intent_evidence_supports, normalize_customer_intent
+from app.intake.manual_guide import Guide, error_code_guide, symptom_guide
 from app.intake.providers import AsyncExtractionProvider, ExtractionProvider
 from app.intake.rules import IntakeRules
 from app.intake.symptom_rules import (
@@ -161,6 +162,43 @@ def effective_fields(state: IntakeState) -> dict[str, str]:
     for field in conflicted:
         result.pop(field, None)
     return result
+
+
+def manual_guide_for(state: IntakeState) -> Guide | None:
+    """확인된 모델·오류코드(없으면 증상)로 설명서 안내를 찾는다.
+
+    이미 보낸 안내는 다시 붙이지 않는다.
+    """
+    req = state["request"]
+    action = state.get("nextAction")
+    if req.handlerMode != "AI" or action is None or action.action == "UNSERVICEABLE":
+        return None
+    if GAS_LEAK_REASON in state["safety"].reasons:
+        return None
+    fields = effective_fields(state)
+    manufacturer, model = fields.get("manufacturer"), fields.get("model")
+    guide = error_code_guide(manufacturer, model, fields.get("error_code")) or symptom_guide(
+        manufacturer, model, fields.get("symptom")
+    )
+    if guide is None:
+        return None
+    first_line = guide.text.split("\n", 1)[0]
+    if any(m.sender == "AI" and first_line in m.content for m in req.messages):
+        return None
+    return guide
+
+
+def guide_interpretation(guide: Guide) -> Interpretation:
+    return Interpretation(
+        kind="ERROR_CODE_TABLE",
+        text=guide.text,
+        reference={
+            "model": guide.model,
+            "sources": ", ".join(
+                f"{r.sourceFile} p.{r.printedPage or r.pdfPage}" for r in guide.references
+            ),
+        },
+    )
 
 
 def validate_schedule_handoff(
@@ -935,10 +973,24 @@ def build_workflow(
                     "reply": Reply(content=content),
                     "interpretations": interpretations,
                 }
+            guide = manual_guide_for(state)
+            if guide is not None:
+                return {
+                    "stage": "SUMMARY",
+                    "reply": Reply(content=guide.text),
+                    "interpretations": [guide_interpretation(guide)],
+                }
             content = "확인 가능한 제품별 매뉴얼 근거가 없어 단정하여 안내하기 어렵습니다."
         else:
             content = "현재 문의 내용을 확인했습니다."
         req = state["request"]
+        interpretations: list[Interpretation] = []
+        # 모델·오류코드(또는 증상)가 설명서 표에 있으면
+        # 증상·조치를 먼저 알려 주고 다음 질문을 잇는다.
+        guide = manual_guide_for(state)
+        if guide is not None:
+            content = f"{guide.text}\n\n{content}"
+            interpretations.append(guide_interpretation(guide))
         # 판독 상태만 설명한다. targetFieldKeys에 없는 재촬영 요청을 덧붙이면
         # Spring의 항목별 askCounts에 잡히지 않는 보완 질문이 생긴다.
         if action.action in {"ASK_MORE_INFO", "CHECK_SCHEDULE", "COMPLETE"}:
@@ -984,7 +1036,11 @@ def build_workflow(
                     f"사진에서 읽은 정보가 맞는지 확인해 주세요.\n{summary}\n"
                     f"다르면 접수에서 수정할 수 있어요.\n\n{content}"
                 )
-        return {"stage": "SUMMARY", "reply": Reply(content=content), "interpretations": []}
+        return {
+            "stage": "SUMMARY",
+            "reply": Reply(content=content),
+            "interpretations": interpretations,
+        }
 
     def validate_result(state: IntakeState) -> dict:
         req = state["request"]
