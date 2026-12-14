@@ -335,18 +335,20 @@ def normalize_work_category(
         evidence = {
             "REPAIR": r"수리|고쳐|고치|보수",
             "INSPECTION": r"점검|살펴|봐주|봐줘|확인해|진단",
-            "LEAK": r"누수|물샘|물(?:이|은)?새",
+            "LEAK": r"누수",
         }[category.value]
         for message in reversed(messages):
             if message.sender != "CUSTOMER":
                 continue
-            text = _work_selection(re.sub(r"\s+", "", message.content))
+            text = _work_selection(re.sub(r"[^\S\n]+", "", message.content))
             for clause in reversed(re.split(r"[.!?。！？,，;；\n]+|지만|(?<=없고)", text)):
                 if re.search(evidence, clause) or (
                     category.value == "REPAIR" and _has_target(_PART_REPLACEMENT, clause)
                 ):
                     if _REJECTED_WORK.search(clause) or has_work_uncertainty(clause):
                         return CategoryDecision(value=None, status="UNCONFIRMED")
+                    if category.value == "LEAK" and not _is_single_work_request(clause):
+                        continue
                     return category
         return CategoryDecision(value=None, status="UNCONFIRMED")
     if category.value != "REPLACEMENT" or category.status != "CONFIRMED":

@@ -348,6 +348,28 @@ def test_unknown_work_does_not_finish_without_a_symptom():
     assert result.nextAction.targetFieldKeys == ["symptom"]
 
 
+def test_heating_only_answer_refines_room_temperature():
+    req = chat(("CUSTOMER", "난방만 안 돼요"), ask_counts={"symptom": 0})
+    req.fields[0].value = "방이 안 따뜻해요"
+    result = run(req, FakeProvider())
+    assert not result.conflicts
+    assert result.nextAction.targetFieldKeys == ["work_category"]
+    assert result.facts[0].value == "난방만 안 돼요"
+
+
+def test_leak_symptom_is_not_a_request_for_leak_work():
+    req = chat(("CUSTOMER", "물이 새요"), categories=("LEAK",))
+    req.fields[0].value = "물이 새요"
+    result = run(req, FakeProvider(work_category="LEAK"))
+    assert result.nextAction.targetFieldKeys == ["work_category"]
+
+
+def test_newline_separates_refused_inspection_from_requested_repair():
+    req = chat(("CUSTOMER", "점검은 필요없어요\n수리해주세요"))
+    assert run(req, FakeProvider()).nextAction.action == "CHECK_SCHEDULE"
+    assert run(req, FakeProvider(work_category="INSPECTION")).workCategory.status == "UNCONFIRMED"
+
+
 def test_requested_part_replacement_is_still_repair():
     req = chat(("CUSTOMER", "조절기를 교체하고 싶어요."))
     result = run(req, FakeProvider(work_category="REPAIR"))
