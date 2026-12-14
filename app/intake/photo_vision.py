@@ -395,6 +395,10 @@ def analyze_photo(
                     photoId=photo.photoId, target="UNKNOWN", reason="FILE_UNREADABLE"
                 )
             )
+        if settings.photo_optics_dir:
+            from app.intake.optics import load
+
+            return load(settings.photo_optics_dir)(image, photo.photoId, remaining)
         detector, reader = _engines(
             settings.photo_yolo_model,
             settings.photo_yolo_prompts,
@@ -410,6 +414,11 @@ def analyze_photo(
 
 def warm_vision(settings: Settings) -> None:
     assert settings.photo_yolo_model and settings.photo_ocr_models_dir
+    if settings.photo_optics_dir:
+        from app.intake.optics import load
+
+        load(settings.photo_optics_dir)
+        return
     detector, reader = _engines(
         settings.photo_yolo_model,
         settings.photo_yolo_prompts,
