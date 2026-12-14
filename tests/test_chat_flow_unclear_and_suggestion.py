@@ -18,6 +18,7 @@ from app.intake.unclear_rules import (
 from app.intake.work_category_rules import (
     INSPECTION_SUGGESTION,
     INSPECTION_SUGGESTION_REASK,
+    REPAIR_SUGGESTION,
     WORK_CATEGORY_QUESTION,
     WORK_CATEGORY_REASK,
     WORK_CATEGORY_RETRY_QUESTIONS,
@@ -290,12 +291,13 @@ def test_chat_shorthand_no_refuses_suggestion():
 
 
 @pytest.mark.parametrize("previous", [WORK_CATEGORY_QUESTION, WORK_CATEGORY_RETRY_QUESTIONS[0]])
-def test_business_without_inspection_gets_owner_check_instead_of_suggestion(previous):
+def test_no_automatic_booking_without_inspection_gets_owner_check(previous):
     req = chat(
         ("AI", previous),
         ("CUSTOMER", "몰라요"),
         ask_counts={"work_category": 0},
         categories=("REPAIR",),
+        automatic=False,
     )
     result = run(req, FakeProvider(work_category=None))
     assert result.nextAction.action == "COMPLETE"
@@ -321,7 +323,18 @@ def test_heating_intake_waits_for_work_answer(inferred, with_photo):
     req.fields[0].messageId = 101
     if with_photo:
         req.photos = [Photo(photoId=56, messageId=103, imageUrl="https://example.org/photo")]
+        model.image_facts = [
+            {
+                "fieldKey": "manufacturer",
+                "value": "경동나비엔",
+                "source": "PHOTO",
+                "evidence": {"photoId": 56},
+                "observedText": "경동나비엔",
+            }
+        ]
     second = run(req, model)
+    assert ("보일러 제조사: 경동나비엔" in second.reply.content) == with_photo
+    assert "증상:" not in second.reply.content
     assert model.image_calls == int(with_photo)
     assert not second.conflicts
     assert second.nextAction.action == "ASK_MORE_INFO"
@@ -333,9 +346,39 @@ def test_heating_intake_waits_for_work_answer(inferred, with_photo):
     req.fields[0].value = second.facts[0].value
     req.fields[0].messageId = 103
     result = run(req, model)
-    assert result.nextAction.action == "COMPLETE"
+    assert result.nextAction.action == "ASK_MORE_INFO"
     assert result.workCategory.status == "UNCONFIRMED"
-    assert "사장님" in result.reply.content
+    assert result.reply.content == REPAIR_SUGGESTION
+    req = chat(
+        *turns,
+        ("AI", result.reply.content),
+        ("CUSTOMER", "네"),
+        categories=("REPAIR",),
+        ask_counts={"symptom": 0, "work_category": 1},
+    )
+    accepted = run(req, model)
+    assert accepted.workCategory.value == "REPAIR"
+    assert accepted.nextAction.action == "CHECK_SCHEDULE"
+
+
+@pytest.mark.parametrize("answer", ["아니요", "잘 모르겠어요", "사장님 확인"])
+def test_declining_repair_does_not_offer_slots(answer):
+    req = chat(("AI", REPAIR_SUGGESTION), ("CUSTOMER", answer), categories=("REPAIR",))
+    assert run(req, FakeProvider()).nextAction.action == "ESCALATE_TO_OWNER"
+
+
+def test_later_photo_keeps_accepted_repair_without_repeating_old_readings():
+    req = chat(
+        ("AI", REPAIR_SUGGESTION),
+        ("CUSTOMER", "네"),
+        ("AI", SCHEDULE_READY_REPLY),
+        ("CUSTOMER", "조절기 사진이에요"),
+        categories=("REPAIR",),
+    )
+    req.photos = [Photo(photoId=57, messageId=103, imageUrl="https://example.org/photo")]
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.action == "CHECK_SCHEDULE"
+    assert result.reply.content == SCHEDULE_REPEAT_REPLY
 
 
 def test_unknown_work_does_not_finish_without_a_symptom():

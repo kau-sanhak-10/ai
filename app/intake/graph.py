@@ -61,6 +61,7 @@ from app.intake.work_category_rules import (
     INSPECTION_REPAIR_QUESTION,
     INSPECTION_SUGGESTION,
     REPAIR_QUESTION,
+    REPAIR_SUGGESTION,
     VISIT_PURPOSE_QUESTION,
     WORK_CATEGORY_QUESTION,
     WORK_CATEGORY_RETRY_QUESTIONS,
@@ -96,11 +97,11 @@ SCHEDULE_REPEAT_REPLY = (
     "비어 있는 시간 중에서 고를 수 있어요. 접수 내용을 바꾸고 싶으시면 말씀해 주세요."
 )
 # 이미 일정 안내를 했으면 같은 문장을 되풀이하지 않는다 (예전 문장 포함)
-_SCHEDULE_REPLIES = {
+_SCHEDULE_REPLIES = (
     SCHEDULE_READY_REPLY,
     SCHEDULE_REPEAT_REPLY,
     "접수된 정보를 바탕으로 방문 가능한 시간을 확인해 주세요.",
-}
+)
 OWNER_CHECK_REPLY = "이 부분은 사장님 확인이 필요해서 전달해 두었어요. 확인되면 안내해 드릴게요."
 
 
@@ -236,6 +237,8 @@ def build_workflow(
         if followup == "INSPECTION_ACCEPTED":
             # 점검 제안에 고객이 동의함: 모델이 대화를 다시 읽어 놓쳐도 점검으로 유지한다.
             category = CategoryDecision(value="INSPECTION", status="CONFIRMED")
+        elif followup == "REPAIR_ACCEPTED":
+            category = CategoryDecision(value="REPAIR", status="CONFIRMED")
         elif followup is not None:
             category = CategoryDecision(value=None, status="UNCONFIRMED")
         else:
@@ -597,7 +600,7 @@ def build_workflow(
             and is_unclear_reply(latest.content)
             and not any(photo.messageId == latest.messageId for photo in req.photos)
             # 접수가 끝나 일정 안내를 한 뒤에는 다시 묻지 않고 일정 안내로 돌려보낸다
-            and not (previous is not None and previous.content in _SCHEDULE_REPLIES)
+            and not (previous is not None and previous.content.endswith(_SCHEDULE_REPLIES))
         ):
             if follows_unclear_reask(previous):
                 return {
@@ -719,7 +722,25 @@ def build_workflow(
                 state.get("workCategoryFollowup") == "SUGGEST_INSPECTION"
                 and "INSPECTION" not in req.business.activeWorkCategories
             ):
-                # 필수 항목을 확인한 뒤에만, 제공하지 않는 점검 대신 사장님이 작업을 정한다.
+                # 수리만 가능한 업체에서도 모른다는 답 자체는 수리 동의가 아니다.
+                if (
+                    req.business.activeWorkCategories == ["REPAIR"]
+                    and req.business.autoBookingEnabled
+                    and req.askCounts.get("work_category", -1) < rules.followupLimit
+                    and not any(
+                        m.sender == "AI" and m.content.endswith(REPAIR_SUGGESTION)
+                        for m in req.messages
+                    )
+                ):
+                    return {
+                        "stage": "DECIDE",
+                        "nextAction": NextAction(
+                            action="ASK_MORE_INFO",
+                            ruleReason="MISSING_FIELD",
+                            targetFieldKeys=["work_category"],
+                            reason="수리 방문 동의 확인",
+                        ),
+                    }
                 return {
                     "stage": "DECIDE",
                     "nextAction": NextAction(
@@ -805,6 +826,7 @@ def build_workflow(
         labels = {
             "manufacturer": "보일러 제조사",
             "model": "보일러 본체 모델명",
+            "controller_model": "조절기 모델명",
             "boiler_type": "보일러 종류",
             "error_code": "오류코드",
             "symptom": "난방·온수·전원 중 어떤 부분이 작동하지 않는지",
@@ -817,7 +839,9 @@ def build_workflow(
                 followup = state.get("workCategoryFollowup")
                 # 최초 질문을 제외한 보완 횟수: 키 없음(-1) → 최초, 0 → 보완 1번째, 1 이상 → 2번째
                 work_followups = state["request"].askCounts.get("work_category", -1)
-                if followup == "SUGGEST_INSPECTION":
+                if action.reason == "수리 방문 동의 확인":
+                    content = REPAIR_SUGGESTION
+                elif followup == "SUGGEST_INSPECTION":
                     content = INSPECTION_SUGGESTION
                 elif followup == "ASK_INSPECTION_REPAIR":
                     content = INSPECTION_REPAIR_QUESTION
@@ -863,7 +887,7 @@ def build_workflow(
             _, previous = latest_customer_and_previous_reply(state["request"].messages)
             content = (
                 SCHEDULE_REPEAT_REPLY
-                if previous is not None and previous.content in _SCHEDULE_REPLIES
+                if previous is not None and previous.content.endswith(_SCHEDULE_REPLIES)
                 else SCHEDULE_READY_REPLY
             )
         elif action.action == "COMPLETE":
@@ -944,6 +968,22 @@ def build_workflow(
                     "FILE_UNREADABLE": "첨부한 사진 파일을 읽지 못했어요.",
                 }[guidance.reason]
                 content = f"{photo_status}\n\n{content}"
+            readings = [
+                f"{labels[f.fieldKey]}: {f.value}"
+                for f in state["facts"]
+                if f.source == "PHOTO"
+                and f.fieldKey != "symptom"
+                and f.status == "CONFIRMED"
+                and f.value
+                and f.evidence.photoId in latest_photos
+            ]
+            if readings:
+                # 다음 작업 질문에 대한 동의와 판독 확인을 섞지 않는다.
+                summary = "\n".join(readings)
+                content = (
+                    f"사진에서 읽은 정보가 맞는지 확인해 주세요.\n{summary}\n"
+                    f"다르면 접수에서 수정할 수 있어요.\n\n{content}"
+                )
         return {"stage": "SUMMARY", "reply": Reply(content=content), "interpretations": []}
 
     def validate_result(state: IntakeState) -> dict:
