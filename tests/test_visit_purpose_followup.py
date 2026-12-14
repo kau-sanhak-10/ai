@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from app.intake.contracts import CategoryDecision, ExistingField, IntentEvidence, Message
 from app.intake.intent_rules import normalize_customer_intent, requests_visit
 from app.intake.providers import ModelOutput
-from app.intake.work_category_rules import VISIT_PURPOSE_QUESTION
+from app.intake.work_category_rules import INSPECTION_SUGGESTION, VISIT_PURPOSE_QUESTION
 from app.main import create_app
 from simulate_ilro_multiturn import SimulatedSpring
 from tests.bedrock_fakes import sdk_client, sdk_session
@@ -68,7 +68,6 @@ def test_denied_cancelled_or_past_visit_does_not_get_visit_acknowledgement(text)
 @pytest.mark.parametrize(
     "text",
     [
-        "잘 모르겠어요",
         "잘 모르겠으니 와서 봐주세요",
         "모델명은 모르겠어요. 작업도 잘 모르겠으니 와서 봐주세요",
         "모델명은 잘 모르겠고 수리인지 교체인지도 모르겠으니 사장님이 봐주세요",
@@ -85,6 +84,21 @@ def test_uncertain_answer_to_visit_purpose_hands_off(text, automatic):
     result = run(req, FakeProvider(work_category="REPAIR"))
     assert result.nextAction.action == "ESCALATE_TO_OWNER"
     assert result.workCategory.status == "UNCONFIRMED"
+
+
+@pytest.mark.parametrize("text", ["잘 모르겠어요", "몰라요"])
+@pytest.mark.parametrize("automatic", [True, False])
+def test_plain_unknown_answer_to_visit_purpose_gets_inspection_suggestion(text, automatic):
+    req = visit_request(
+        text,
+        previous_question="사진 일부를 읽지 못했어요.\n\n" + VISIT_PURPOSE_QUESTION,
+        automatic=automatic,
+    )
+    result = run(req, FakeProvider(work_category="REPAIR"))
+    assert result.nextAction.action == "ASK_MORE_INFO"
+    assert result.nextAction.targetFieldKeys == ["work_category"]
+    assert result.workCategory.status == "UNCONFIRMED"
+    assert result.reply.content == INSPECTION_SUGGESTION
 
 
 def test_delegating_visit_judgment_without_named_owner_still_requests_a_person():

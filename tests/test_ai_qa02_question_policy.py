@@ -6,7 +6,12 @@ from unittest.mock import patch
 import pytest
 
 from app.intake.contracts import ExistingField, PhotoGuidance, Understanding
-from app.intake.graph import build_workflow
+from app.intake.graph import (
+    AUTO_BOOKING_OFF_REPLY,
+    OWNER_CHECK_REPLY,
+    WORK_ESCALATION_REPLY,
+    build_workflow,
+)
 from app.intake.rules import load_rules
 from simulate_ilro_multiturn import SimulatedSpring
 from tests.test_intake_graph import FakeProvider, payload, run, symptom
@@ -64,7 +69,7 @@ def test_other_field_counts_do_not_change_initial_symptom_question(count):
 
 
 @pytest.mark.parametrize("reason", ["auto_booking_off", "work_category", "manufacturer"])
-def test_non_symptom_handoffs_keep_existing_reply(reason):
+def test_non_symptom_handoffs_explain_what_happens_next(reason):
     req = payload(ask_counts={"symptom": 2})
     provider = FakeProvider(text_facts=[symptom()])
     rules = load_rules()
@@ -79,8 +84,13 @@ def test_non_symptom_handoffs_keep_existing_reply(reason):
     result = build_workflow(provider, rules).invoke({"request": req, "observations": []})["result"]
     assert result.nextAction.action == "ESCALATE_TO_OWNER"
     assert "symptom" not in result.nextAction.targetFieldKeys
-    assert result.reply.content == (
-        "사장님 확인이 필요한 내용입니다. 화면의 상담 연결 절차로 진행해 주세요."
+    assert (
+        result.reply.content
+        == {
+            "auto_booking_off": AUTO_BOOKING_OFF_REPLY,
+            "work_category": WORK_ESCALATION_REPLY,
+            "manufacturer": OWNER_CHECK_REPLY,
+        }[reason]
     )
 
 
@@ -92,9 +102,7 @@ def test_safety_or_direct_request_keeps_priority_over_symptom_handoff(safety):
     result = run(req, FakeProvider(safety=safety))
     assert result.nextAction.action == "ESCALATE_TO_OWNER"
     assert result.nextAction.ruleReason == ("SAFETY" if safety else "DONE")
-    assert result.reply.content == (
-        "사장님 확인이 필요한 내용입니다. 화면의 상담 연결 절차로 진행해 주세요."
-    )
+    assert result.reply.content == OWNER_CHECK_REPLY
 
 
 @pytest.mark.parametrize("field", ["symptom", "work_category"])
