@@ -74,6 +74,7 @@ from app.intake.work_category_rules import (
 )
 
 UNCLEAR_REASK_REASON = "고객 답변을 이해하지 못해 앞 질문을 쉽게 다시 물음"
+PHOTO_ONLY_REASON = "사진만 보낸 경우 앞 질문 유지"
 HEATING_QUESTION = "방이 따뜻해지지 않는군요. 난방만 안 되나요, 아니면 온수도 안 나오나요?"
 UNCLEAR_ESCALATION_REASON = "고객 답변을 두 번 연속 이해하지 못함"
 WORK_UNRESOLVED_REASON = "작업 유형을 끝내 확인할 수 없음"
@@ -595,6 +596,29 @@ def build_workflow(
                 ),
             }
         latest, previous = latest_customer_and_previous_reply(req.messages)
+        # 사진은 증상·작업 선택에 대한 대답이 아니다. 연달아 보낸 글이 있으면 함께 판단한다.
+        if (
+            latest
+            and not latest.content.strip()
+            and any(p.messageId == latest.messageId for p in pending_photos(state))
+            and previous
+            and previous.sender == "AI"
+            and ("work_category" in req.askCounts or "symptom" in req.askCounts)
+            and not previous.content.endswith(_SCHEDULE_REPLIES)
+            and not any(
+                m.content.strip()
+                for m in takewhile(lambda m: m.sender == "CUSTOMER", reversed(req.messages))
+            )
+        ):
+            return {
+                "stage": "DECIDE",
+                "nextAction": NextAction(
+                    action="ASK_MORE_INFO",
+                    ruleReason="MISSING_FIELD",
+                    targetFieldKeys=[],
+                    reason=PHOTO_ONLY_REASON,
+                ),
+            }
         if (
             latest is not None
             and is_unclear_reply(latest.content)
@@ -831,7 +855,11 @@ def build_workflow(
             "error_code": "오류코드",
             "symptom": "난방·온수·전원 중 어떤 부분이 작동하지 않는지",
         }
-        if action.action == "ASK_MORE_INFO" and action.reason == UNCLEAR_REASK_REASON:
+        if action.reason == PHOTO_ONLY_REASON:
+            _, previous = latest_customer_and_previous_reply(state["request"].messages)
+            assert previous is not None
+            content = previous.content.rsplit("\n\n", 1)[-1]
+        elif action.action == "ASK_MORE_INFO" and action.reason == UNCLEAR_REASK_REASON:
             _, previous = latest_customer_and_previous_reply(state["request"].messages)
             content = f"{UNCLEAR_REPLY_PREFIX} {reask_question(previous)}"
         elif action.action == "ASK_MORE_INFO":
@@ -860,7 +888,8 @@ def build_workflow(
             elif target == "symptom":
                 # 최초 질문을 제외한 횟수이므로 0부터 첫 보완 문구를 사용한다.
                 followup_count = state["request"].askCounts.get("symptom", -1)
-                if action.reason == "난방과 온수 불편 구분":
+                latest, _ = latest_customer_and_previous_reply(state["request"].messages)
+                if followup_count < 0 and latest and heating_complaint(latest.content):
                     content = HEATING_QUESTION
                 elif followup_count == 0:
                     content = (
@@ -966,6 +995,7 @@ def build_workflow(
                     ),
                     "UNREADABLE": f"첨부한 사진에서 {target_label}의 일부 정보를 읽지 못했어요.",
                     "FILE_UNREADABLE": "첨부한 사진 파일을 읽지 못했어요.",
+                    "ANALYSIS_FAILED": "사진을 분석하지 못했어요. 글로 계속 상담할 수 있어요.",
                 }[guidance.reason]
                 content = f"{photo_status}\n\n{content}"
             readings = [
@@ -977,6 +1007,8 @@ def build_workflow(
                 and f.value
                 and f.evidence.photoId in latest_photos
             ]
+            if not readings and not guidance and latest_photos - set(req.processedPhotoIds):
+                content = f"사진에서 읽은 정보가 없어요. 글로 계속 상담할 수 있어요.\n\n{content}"
             if readings:
                 # 다음 작업 질문에 대한 동의와 판독 확인을 섞지 않는다.
                 summary = "\n".join(readings)
