@@ -298,9 +298,60 @@ def test_business_without_inspection_gets_owner_check_instead_of_suggestion(prev
         categories=("REPAIR",),
     )
     result = run(req, FakeProvider(work_category=None))
-    assert result.nextAction.action == "ESCALATE_TO_OWNER"
+    assert result.nextAction.action == "COMPLETE"
     assert result.reply.content == WORK_ESCALATION_REPLY
     assert result.reply.content != INSPECTION_SUGGESTION
+
+
+@pytest.mark.parametrize("inferred", [None, "INSPECTION", "REPAIR", "LEAK", "REPLACEMENT"])
+@pytest.mark.parametrize("with_photo", [False, True])
+def test_heating_intake_waits_for_work_answer(inferred, with_photo):
+    turns = [("AI", GREETING), ("CUSTOMER", "방이 안따뜻해요")]
+    req = chat(*turns, categories=("REPAIR",))
+    req.fields = []
+    model = FakeProvider(work_category=inferred)
+    first = run(req, model)
+    assert first.nextAction.action == "ASK_MORE_INFO"
+    assert first.nextAction.targetFieldKeys == ["symptom"]
+    assert "온수" in first.reply.content
+
+    turns.extend([("AI", first.reply.content), ("CUSTOMER", "난방이 안되는거 같아요")])
+    req = chat(*turns, categories=("REPAIR",), ask_counts={"symptom": 0})
+    req.fields[0].value = first.facts[0].value
+    req.fields[0].messageId = 101
+    if with_photo:
+        req.photos = [Photo(photoId=56, messageId=103, imageUrl="https://example.org/photo")]
+    second = run(req, model)
+    assert model.image_calls == int(with_photo)
+    assert not second.conflicts
+    assert second.nextAction.action == "ASK_MORE_INFO"
+    assert second.nextAction.targetFieldKeys == ["work_category"]
+    assert "수리" in second.reply.content
+
+    turns.extend([("AI", second.reply.content), ("CUSTOMER", "잘 모르겠어요")])
+    req = chat(*turns, categories=("REPAIR",), ask_counts={"symptom": 0, "work_category": 0})
+    req.fields[0].value = second.facts[0].value
+    req.fields[0].messageId = 103
+    result = run(req, model)
+    assert result.nextAction.action == "COMPLETE"
+    assert result.workCategory.status == "UNCONFIRMED"
+    assert "사장님" in result.reply.content
+
+
+def test_unknown_work_does_not_finish_without_a_symptom():
+    req = chat(
+        ("AI", WORK_CATEGORY_QUESTION), ("CUSTOMER", "잘 모르겠어요"), categories=("REPAIR",)
+    )
+    req.fields = []
+    result = run(req, FakeProvider(work_category="INSPECTION"))
+    assert result.nextAction.action == "ASK_MORE_INFO"
+    assert result.nextAction.targetFieldKeys == ["symptom"]
+
+
+def test_requested_part_replacement_is_still_repair():
+    req = chat(("CUSTOMER", "조절기를 교체하고 싶어요."))
+    result = run(req, FakeProvider(work_category="REPAIR"))
+    assert result.nextAction.action == "CHECK_SCHEDULE"
 
 
 def test_schedule_ready_points_to_visit_screen():

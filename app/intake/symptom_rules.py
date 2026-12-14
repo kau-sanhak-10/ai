@@ -94,6 +94,20 @@ def reports_possible_gas_leak(value: str) -> bool:
     return False
 
 
+def heating_complaint(value: str) -> bool:
+    """난방 불편만 말한 경우. 온수 등 다른 증상이나 부정·정정이 붙으면 합치지 않는다."""
+    compact = re.sub(r"\s+", "", value).rstrip(".!。！")
+    return bool(
+        re.fullmatch(
+            r"(?:(?:방|실내|방바닥|바닥|난방)(?:이|가|은|는)?(?:잘|전혀|제대로)?"
+            r"(?:안따뜻해|따뜻해지지않아|안따뜻해져|안따뜻해지|따뜻하지않아)|"
+            r"난방(?:이|은)?(?:잘|전혀|제대로)?(?:안돼|안되|안됩|안됨|불량|불작동))"
+            r"(?:요|네요|니다|는(?:거|것)같아요|는듯해요)?",
+            compact,
+        )
+    )
+
+
 def is_specific_symptom(value: str) -> bool:
     compact = re.sub(r"\s+", "", value).lower()
     return any(

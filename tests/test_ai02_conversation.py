@@ -161,7 +161,7 @@ def correction_request(source="CUSTOMER", *, correction_id=900, explicit=True, f
     req = payload(
         fields=[old],
         messages=[
-            message(898, "난방이 안 돼요").model_dump(),
+            message(898, "난방이 안 돼요. 수리요.").model_dump(),
             message(900, latest).model_dump(),
         ],
     )

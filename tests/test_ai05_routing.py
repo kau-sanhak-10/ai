@@ -226,6 +226,7 @@ def test_customer_correction_after_unsupported_category_can_reach_schedule():
 
 def test_missing_leak_symptom_asks_about_water_leak_instead_of_heating():
     req = payload(business={"activeWorkCategories": ["LEAK"], "autoBookingEnabled": True})
+    req.messages[0].content = "누수 수리요."
     result = run(req, FakeProvider(work_category="LEAK"))
     assert result.nextAction.action == "ASK_MORE_INFO"
     assert result.nextAction.targetFieldKeys == ["symptom"]

@@ -175,7 +175,7 @@ def test_corrupt_photo_preserves_text_and_does_not_force_handoff(monkeypatch):
     infer = Mock(side_effect=AssertionError("invalid image bytes must not reach the models"))
     monkeypatch.setattr("app.intake.photo_vision._engines", infer)
     request = payload(photos=[{"photoId": 27, "messageId": 900, "imageUrl": URL}])
-    request.messages[0].content = "온수가 안 나와요."
+    request.messages[0].content = "수리요. 온수가 안 나와요."
     headers = {"X-Internal-Key": "internal-test-key"}
     path = "/internal/v1/inquiries/analyze"
     client = TestClient(create_app())

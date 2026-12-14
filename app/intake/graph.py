@@ -43,7 +43,12 @@ from app.intake.contracts import (
 from app.intake.intent_rules import intent_evidence_supports, normalize_customer_intent
 from app.intake.providers import AsyncExtractionProvider, ExtractionProvider
 from app.intake.rules import IntakeRules
-from app.intake.symptom_rules import GAS_LEAK_REASON, is_specific_symptom, reports_possible_gas_leak
+from app.intake.symptom_rules import (
+    GAS_LEAK_REASON,
+    heating_complaint,
+    is_specific_symptom,
+    reports_possible_gas_leak,
+)
 from app.intake.unclear_rules import (
     UNCLEAR_ESCALATION_REPLY,
     UNCLEAR_REPLY_PREFIX,
@@ -55,6 +60,7 @@ from app.intake.unclear_rules import (
 from app.intake.work_category_rules import (
     INSPECTION_REPAIR_QUESTION,
     INSPECTION_SUGGESTION,
+    REPAIR_QUESTION,
     VISIT_PURPOSE_QUESTION,
     WORK_CATEGORY_QUESTION,
     WORK_CATEGORY_RETRY_QUESTIONS,
@@ -67,6 +73,7 @@ from app.intake.work_category_rules import (
 )
 
 UNCLEAR_REASK_REASON = "고객 답변을 이해하지 못해 앞 질문을 쉽게 다시 물음"
+HEATING_QUESTION = "방이 따뜻해지지 않는군요. 난방만 안 되나요, 아니면 온수도 안 나오나요?"
 UNCLEAR_ESCALATION_REASON = "고객 답변을 두 번 연속 이해하지 못함"
 WORK_UNRESOLVED_REASON = "작업 유형을 끝내 확인할 수 없음"
 WORK_OWNER_CHECK_REASON = "방문 또는 점검·수리 요청의 작업 판단은 사장님 확인 필요"
@@ -226,13 +233,6 @@ def build_workflow(
             or inspection_repair_followup(messages)
             or visit_purpose_followup(messages, raw.workCategory)
         )
-        if (
-            followup == "SUGGEST_INSPECTION"
-            and "INSPECTION" not in state["request"].business.activeWorkCategories
-        ):
-            # 점검을 하지 않는 업체에는 제안하지 않는다. 제안 뒤 '네'가 곧바로 제공 범위
-            # 밖으로 넘어가지 않도록 처음부터 사장님이 작업을 정하게 한다.
-            followup = "OWNER_CHECK"
         if followup == "INSPECTION_ACCEPTED":
             # 점검 제안에 고객이 동의함: 모델이 대화를 다시 읽어 놓쳐도 점검으로 유지한다.
             category = CategoryDecision(value="INSPECTION", status="CONFIRMED")
@@ -240,9 +240,26 @@ def build_workflow(
             category = CategoryDecision(value=None, status="UNCONFIRMED")
         else:
             category = normalize_work_category(raw.workCategory, messages)
+        observations = raw.observations
+        if heating_complaint(latest.content):
+            # 모델이 생략하거나 다른 말로 요약해도 고객이 직접 쓴 난방 증상을 유지한다.
+            observations = [
+                item
+                for item in observations
+                if not (item.fieldKey == "symptom" and item.evidence.messageId == latest.messageId)
+            ]
+            observations.append(
+                RawObservation(
+                    fieldKey="symptom",
+                    value=latest.content.strip(),
+                    observedText=latest.content,
+                    source="CUSTOMER",
+                    evidence=Evidence(messageId=latest.messageId),
+                )
+            )
         return {
             "stage": "EXTRACT",
-            "observations": raw.observations,
+            "observations": observations,
             "intent": intent,
             "intentEvidence": raw.intentEvidence
             if intent in {"ASK_OWNER", "CALLBACK"}
@@ -475,7 +492,13 @@ def build_workflow(
                 else v.value.strip().lower()
                 for v in candidates
             }
-            if len(unique) > 1:
+            # '방이 안 따뜻해요' → '난방이 안 돼요'는 충돌이 아니라 같은 증상의 구체화.
+            heating_update = (
+                field_key == "symptom"
+                and len(unique) > 1
+                and all(v.source == "CUSTOMER" and heating_complaint(v.value) for v in candidates)
+            )
+            if len(unique) > 1 and not heating_update:
                 conflicts.append(Conflict(fieldKey=field_key, candidates=candidates))
                 # 10/26: 참고정보 충돌로 질문 한도에 도달한 경우만 미확인 제안.
                 # OWNER 출처는 AI가 변경할 수 없고, 필수정보 충돌은 계속 차단한다.
@@ -500,7 +523,7 @@ def build_workflow(
             if existing and existing.source == "OWNER":
                 # 사장님 수정값은 어떤 AI 출력으로도 덮어쓰지 않는다.
                 continue
-            if existing_confirmed:
+            if existing_confirmed and not heating_update:
                 continue
             if confirmed:
                 item = confirmed[-1]
@@ -677,6 +700,35 @@ def build_workflow(
                 ),
             }
         if category.status != "CONFIRMED" or category.value is None:
+            if (
+                heating_complaint(latest_customer)
+                and "난방" not in latest_customer
+                and "work_category" not in req.askCounts
+                and "symptom" not in req.askCounts
+            ):
+                return {
+                    "stage": "DECIDE",
+                    "nextAction": NextAction(
+                        action="ASK_MORE_INFO",
+                        ruleReason="MISSING_FIELD",
+                        targetFieldKeys=["symptom"],
+                        reason="난방과 온수 불편 구분",
+                    ),
+                }
+            if (
+                state.get("workCategoryFollowup") == "SUGGEST_INSPECTION"
+                and "INSPECTION" not in req.business.activeWorkCategories
+            ):
+                # 필수 항목을 확인한 뒤에만, 제공하지 않는 점검 대신 사장님이 작업을 정한다.
+                return {
+                    "stage": "DECIDE",
+                    "nextAction": NextAction(
+                        action="COMPLETE",
+                        ruleReason="DONE",
+                        targetFieldKeys=[],
+                        reason=WORK_OWNER_CHECK_REASON,
+                    ),
+                }
             # 점검 제안은 한 상담에서 한 번은 한도와 상관없이 해 본다.
             suggested = any(
                 m.sender == "AI" and is_inspection_suggestion(m.content) for m in req.messages
@@ -772,7 +824,11 @@ def build_workflow(
                 elif followup == "ASK_VISIT_PURPOSE":
                     content = VISIT_PURPOSE_QUESTION
                 elif work_followups < 0:
-                    content = WORK_CATEGORY_QUESTION
+                    content = (
+                        REPAIR_QUESTION
+                        if state["request"].business.activeWorkCategories == ["REPAIR"]
+                        else WORK_CATEGORY_QUESTION
+                    )
                 else:
                     content = WORK_CATEGORY_RETRY_QUESTIONS[
                         min(work_followups, len(WORK_CATEGORY_RETRY_QUESTIONS) - 1)
@@ -780,7 +836,9 @@ def build_workflow(
             elif target == "symptom":
                 # 최초 질문을 제외한 횟수이므로 0부터 첫 보완 문구를 사용한다.
                 followup_count = state["request"].askCounts.get("symptom", -1)
-                if followup_count == 0:
+                if action.reason == "난방과 온수 불편 구분":
+                    content = HEATING_QUESTION
+                elif followup_count == 0:
                     content = (
                         "정확한 고장 원인은 몰라도 괜찮아요. 평소와 달라서 불편했던 점이 있었나요?"
                     )
@@ -808,6 +866,8 @@ def build_workflow(
                 if previous is not None and previous.content in _SCHEDULE_REPLIES
                 else SCHEDULE_READY_REPLY
             )
+        elif action.action == "COMPLETE":
+            content = WORK_ESCALATION_REPLY
         elif action.action == "ESCALATE_TO_OWNER":
             if GAS_LEAK_REASON in state["safety"].reasons:
                 content = (

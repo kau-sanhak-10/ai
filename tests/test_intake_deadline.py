@@ -147,7 +147,7 @@ def test_async_service_analyzes_only_new_photo_and_returns_grounded_facts(monkey
             for photo_id in (56, 57)
         ]
     )
-    req.messages[0].content = "온수가 안 나와요."
+    req.messages[0].content = "수리요. 온수가 안 나와요."
     req.processedPhotoIds = [56]
     with (
         patch("boto3.session.Session", return_value=sdk_session(client)),
