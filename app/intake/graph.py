@@ -44,14 +44,57 @@ from app.intake.intent_rules import intent_evidence_supports, normalize_customer
 from app.intake.providers import AsyncExtractionProvider, ExtractionProvider
 from app.intake.rules import IntakeRules
 from app.intake.symptom_rules import GAS_LEAK_REASON, is_specific_symptom, reports_possible_gas_leak
+from app.intake.unclear_rules import (
+    UNCLEAR_ESCALATION_REPLY,
+    UNCLEAR_REPLY_PREFIX,
+    follows_unclear_reask,
+    is_unclear_reply,
+    latest_customer_and_previous_reply,
+    reask_question,
+)
 from app.intake.work_category_rules import (
     INSPECTION_REPAIR_QUESTION,
+    INSPECTION_SUGGESTION,
     VISIT_PURPOSE_QUESTION,
+    WORK_CATEGORY_QUESTION,
+    WORK_CATEGORY_RETRY_QUESTIONS,
     WorkCategoryFollowup,
     inspection_repair_followup,
+    inspection_suggestion_followup,
+    is_inspection_suggestion,
     normalize_work_category,
     visit_purpose_followup,
 )
+
+UNCLEAR_REASK_REASON = "고객 답변을 이해하지 못해 앞 질문을 쉽게 다시 물음"
+UNCLEAR_ESCALATION_REASON = "고객 답변을 두 번 연속 이해하지 못함"
+WORK_UNRESOLVED_REASON = "작업 유형을 끝내 확인할 수 없음"
+WORK_OWNER_CHECK_REASON = "방문 또는 점검·수리 요청의 작업 판단은 사장님 확인 필요"
+AUTO_BOOKING_OFF_REASON = "업체의 자동 예약이 비활성화되어 사장님 확인 필요"
+
+# 사장님 확인으로 넘길 때 고객에게 다음에 무슨 일이 일어나는지 알려 준다.
+WORK_ESCALATION_REPLY = (
+    "작업 종류는 사장님이 확인해서 정해 드릴게요. "
+    "지금까지 말씀하신 내용은 저장됐고, 사장님이 보고 연락드릴 거예요."
+)
+AUTO_BOOKING_OFF_REPLY = (
+    "접수 내용을 사장님께 전달했어요. 방문 일정은 사장님이 확인 후 안내해 드려요."
+)
+SCHEDULE_READY_REPLY = (
+    "접수에 필요한 내용은 다 받았어요. 방문정보 입력 화면으로 넘어갈게요. "
+    "연락처와 주소를 남기시면 비어 있는 방문 시간을 고를 수 있어요."
+)
+SCHEDULE_REPEAT_REPLY = (
+    "방문 시간은 채팅으로 정하지 않아요. 오른쪽 위 '접수' 버튼에서 연락처와 주소를 남기시면 "
+    "비어 있는 시간 중에서 고를 수 있어요. 접수 내용을 바꾸고 싶으시면 말씀해 주세요."
+)
+# 이미 일정 안내를 했으면 같은 문장을 되풀이하지 않는다 (예전 문장 포함)
+_SCHEDULE_REPLIES = {
+    SCHEDULE_READY_REPLY,
+    SCHEDULE_REPEAT_REPLY,
+    "접수된 정보를 바탕으로 방문 가능한 시간을 확인해 주세요.",
+}
+OWNER_CHECK_REPLY = "이 부분은 사장님 확인이 필요해서 전달해 두었어요. 확인되면 안내해 드릴게요."
 
 
 class IntakeState(TypedDict, total=False):
@@ -177,9 +220,26 @@ def build_workflow(
             evidence=raw.intentEvidence,
             message_id=latest.messageId,
         )
-        followup = inspection_repair_followup(state["request"].messages) or visit_purpose_followup(
-            state["request"].messages, raw.workCategory
+        messages = state["request"].messages
+        followup = (
+            inspection_suggestion_followup(messages)
+            or inspection_repair_followup(messages)
+            or visit_purpose_followup(messages, raw.workCategory)
         )
+        if (
+            followup == "SUGGEST_INSPECTION"
+            and "INSPECTION" not in state["request"].business.activeWorkCategories
+        ):
+            # 점검을 하지 않는 업체에는 제안하지 않는다. 제안 뒤 '네'가 곧바로 제공 범위
+            # 밖으로 넘어가지 않도록 처음부터 사장님이 작업을 정하게 한다.
+            followup = "OWNER_CHECK"
+        if followup == "INSPECTION_ACCEPTED":
+            # 점검 제안에 고객이 동의함: 모델이 대화를 다시 읽어 놓쳐도 점검으로 유지한다.
+            category = CategoryDecision(value="INSPECTION", status="CONFIRMED")
+        elif followup is not None:
+            category = CategoryDecision(value=None, status="UNCONFIRMED")
+        else:
+            category = normalize_work_category(raw.workCategory, messages)
         return {
             "stage": "EXTRACT",
             "observations": raw.observations,
@@ -191,9 +251,7 @@ def build_workflow(
                 intent, raw.intentEvidence, latest.content, latest.messageId
             )
             else None,
-            "workCategory": CategoryDecision(value=None, status="UNCONFIRMED")
-            if followup is not None
-            else normalize_work_category(raw.workCategory, state["request"].messages),
+            "workCategory": category,
             "workCategoryFollowup": followup,
             "safety": Safety(
                 flag=state["request"].safetyFlag or raw.safety.flag or gas_report,
@@ -507,7 +565,35 @@ def build_workflow(
                     action="ESCALATE_TO_OWNER",
                     ruleReason="DONE",
                     targetFieldKeys=[],
-                    reason="방문 또는 점검·수리 요청의 작업 판단은 사장님 확인 필요",
+                    reason=WORK_OWNER_CHECK_REASON,
+                ),
+            }
+        latest, previous = latest_customer_and_previous_reply(req.messages)
+        if (
+            latest is not None
+            and is_unclear_reply(latest.content)
+            and not any(photo.messageId == latest.messageId for photo in req.photos)
+            # 접수가 끝나 일정 안내를 한 뒤에는 다시 묻지 않고 일정 안내로 돌려보낸다
+            and not (previous is not None and previous.content in _SCHEDULE_REPLIES)
+        ):
+            if follows_unclear_reask(previous):
+                return {
+                    "stage": "DECIDE",
+                    "nextAction": NextAction(
+                        action="ESCALATE_TO_OWNER",
+                        ruleReason="LOW_CONFIDENCE",
+                        targetFieldKeys=[],
+                        reason=UNCLEAR_ESCALATION_REASON,
+                    ),
+                }
+            # 항목 보완 횟수에 넣지 않도록 대상 항목을 비운다.
+            return {
+                "stage": "DECIDE",
+                "nextAction": NextAction(
+                    action="ASK_MORE_INFO",
+                    ruleReason="MISSING_FIELD",
+                    targetFieldKeys=[],
+                    reason=UNCLEAR_REASK_REASON,
                 ),
             }
         return {"stage": "DECIDE", "nextAction": None}
@@ -591,14 +677,24 @@ def build_workflow(
                 ),
             }
         if category.status != "CONFIRMED" or category.value is None:
-            if req.askCounts.get("work_category", -1) >= rules.followupLimit:
+            # 점검 제안은 한 상담에서 한 번은 한도와 상관없이 해 본다.
+            suggested = any(
+                m.sender == "AI" and is_inspection_suggestion(m.content) for m in req.messages
+            )
+            first_suggestion = (
+                state.get("workCategoryFollowup") == "SUGGEST_INSPECTION" and not suggested
+            )
+            if (
+                req.askCounts.get("work_category", -1) >= rules.followupLimit
+                and not first_suggestion
+            ):
                 return {
                     "stage": "DECIDE",
                     "nextAction": NextAction(
                         action="ESCALATE_TO_OWNER",
                         ruleReason="LOW_CONFIDENCE",
                         targetFieldKeys=[],
-                        reason="작업 유형을 끝내 확인할 수 없음",
+                        reason=WORK_UNRESOLVED_REASON,
                     ),
                 }
             return {
@@ -617,7 +713,7 @@ def build_workflow(
                     action="ESCALATE_TO_OWNER",
                     ruleReason="DONE",
                     targetFieldKeys=[],
-                    reason="업체의 자동 예약이 비활성화되어 사장님 확인 필요",
+                    reason=AUTO_BOOKING_OFF_REASON,
                 ),
             }
         return {
@@ -661,29 +757,26 @@ def build_workflow(
             "error_code": "오류코드",
             "symptom": "난방·온수·전원 중 어떤 부분이 작동하지 않는지",
         }
-        if action.action == "ASK_MORE_INFO":
+        if action.action == "ASK_MORE_INFO" and action.reason == UNCLEAR_REASK_REASON:
+            _, previous = latest_customer_and_previous_reply(state["request"].messages)
+            content = f"{UNCLEAR_REPLY_PREFIX} {reask_question(previous)}"
+        elif action.action == "ASK_MORE_INFO":
             if target == "work_category":
-                if state.get("workCategoryFollowup") == "ASK_INSPECTION_REPAIR":
+                followup = state.get("workCategoryFollowup")
+                # 최초 질문을 제외한 보완 횟수: 키 없음(-1) → 최초, 0 → 보완 1번째, 1 이상 → 2번째
+                work_followups = state["request"].askCounts.get("work_category", -1)
+                if followup == "SUGGEST_INSPECTION":
+                    content = INSPECTION_SUGGESTION
+                elif followup == "ASK_INSPECTION_REPAIR":
                     content = INSPECTION_REPAIR_QUESTION
-                elif state.get("workCategoryFollowup") == "ASK_VISIT_PURPOSE":
+                elif followup == "ASK_VISIT_PURPOSE":
                     content = VISIT_PURPOSE_QUESTION
+                elif work_followups < 0:
+                    content = WORK_CATEGORY_QUESTION
                 else:
-                    followup_count = state["request"].askCounts.get("work_category", -1)
-                    if followup_count == 0:
-                        content = (
-                            "정확한 작업 종류는 몰라도 괜찮아요. "
-                            "우선 상태 점검을 원하시나요, 수리를 원하시나요?"
-                        )
-                    elif followup_count >= 1:
-                        content = (
-                            "어떤 작업이 필요한지 아직 판단하기 어려우신가요? "
-                            "어려우시면 사장님 확인으로 연결할 수 있어요."
-                        )
-                    else:
-                        content = (
-                            "어떤 작업을 원하시는지 알려주실 수 있을까요? (점검, 수리, 교체 등) "
-                            "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
-                        )
+                    content = WORK_CATEGORY_RETRY_QUESTIONS[
+                        min(work_followups, len(WORK_CATEGORY_RETRY_QUESTIONS) - 1)
+                    ]
             elif target == "symptom":
                 # 최초 질문을 제외한 횟수이므로 0부터 첫 보완 문구를 사용한다.
                 followup_count = state["request"].askCounts.get("symptom", -1)
@@ -709,7 +802,12 @@ def build_workflow(
         elif action.action == "REQUEST_IMAGE":
             content = "확인 가능한 제품 라벨이나 오류 표시창 사진을 첨부해 주실 수 있을까요?"
         elif action.action == "CHECK_SCHEDULE":
-            content = "접수된 정보를 바탕으로 방문 가능한 시간을 확인해 주세요."
+            _, previous = latest_customer_and_previous_reply(state["request"].messages)
+            content = (
+                SCHEDULE_REPEAT_REPLY
+                if previous is not None and previous.content in _SCHEDULE_REPLIES
+                else SCHEDULE_READY_REPLY
+            )
         elif action.action == "ESCALATE_TO_OWNER":
             if GAS_LEAK_REASON in state["safety"].reasons:
                 content = (
@@ -721,17 +819,14 @@ def build_workflow(
                     "지금은 증상을 확인하기 어려워 사장님 확인이 필요해요. "
                     "남겨주신 내용을 바탕으로 상담을 이어가 주세요."
                 )
-            elif (
-                action.ruleReason == "LOW_CONFIDENCE"
-                and target is None
-                and state["workCategory"].status == "UNCONFIRMED"
-            ):
-                content = (
-                    "작업 종류를 확인하기 어려워 사장님 확인이 필요해요. "
-                    "남겨주신 증상과 요청을 바탕으로 상담을 이어가 주세요."
-                )
+            elif action.reason == UNCLEAR_ESCALATION_REASON:
+                content = UNCLEAR_ESCALATION_REPLY
+            elif action.reason in {WORK_UNRESOLVED_REASON, WORK_OWNER_CHECK_REASON}:
+                content = WORK_ESCALATION_REPLY
+            elif action.reason == AUTO_BOOKING_OFF_REASON:
+                content = AUTO_BOOKING_OFF_REPLY
             else:
-                content = "사장님 확인이 필요한 내용입니다. 화면의 상담 연결 절차로 진행해 주세요."
+                content = OWNER_CHECK_REPLY
         elif action.action == "UNSERVICEABLE":
             content = "요청하신 작업은 현재 이 업체에서 제공하지 않아 접수를 진행하기 어렵습니다."
         elif action.action == "ANSWER_SIDE_QUESTION":

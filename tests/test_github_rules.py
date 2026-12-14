@@ -156,7 +156,9 @@ def test_merges_environment_success_history_with_runtime_current_version(github)
     assert deploy_query["environment"] == "dev"
 
 
-@pytest.mark.parametrize("state", ["error", "failure", "in_progress", "pending", "queued"])
+@pytest.mark.parametrize(
+    "state", ["error", "failure", "in_progress", "pending", "queued", "waiting", "future_state"]
+)
 def test_unsuccessful_deployment_is_not_marked_deployed(github, state):
     github.deployments = [{"id": 1, "sha": LATEST, "environment": "dev"}]
     github.statuses = {1: [{"state": state}]}
@@ -173,6 +175,27 @@ def test_retry_failure_does_not_erase_a_previous_success(github):
     github.statuses = {2: [{"state": "failure"}], 1: [{"state": "success"}]}
     previous = get_history().json()["result"]["content"][2]
     assert previous["deployed"] is True and previous["isCurrent"] is False
+
+
+def test_environment_waiting_status_does_not_break_history(github):
+    # 실제 GitHub Environments 배포 상태 순서 (dev 배포마다 waiting이 끼어 있음, #29)
+    github.deployments = [{"id": 1, "sha": PREVIOUS, "environment": "dev"}]
+    github.statuses = {
+        1: [
+            {"state": "success"},
+            {"state": "in_progress"},
+            {"state": "queued"},
+            {"state": "waiting"},
+        ]
+    }
+    response = get_history()
+    assert response.status_code == 200
+    flags = {
+        item["commitSha"]: (item["deployed"], item["isCurrent"])
+        for item in response.json()["result"]["content"]
+    }
+    assert flags[PREVIOUS] == (True, False)
+    assert flags[CURRENT] == (True, True)
 
 
 def test_inactive_without_success_evidence_is_not_reported_as_undeployed(github):

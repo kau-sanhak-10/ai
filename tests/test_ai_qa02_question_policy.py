@@ -6,7 +6,12 @@ from unittest.mock import patch
 import pytest
 
 from app.intake.contracts import ExistingField, PhotoGuidance, Understanding
-from app.intake.graph import build_workflow
+from app.intake.graph import (
+    AUTO_BOOKING_OFF_REPLY,
+    OWNER_CHECK_REPLY,
+    WORK_ESCALATION_REPLY,
+    build_workflow,
+)
 from app.intake.rules import load_rules
 from simulate_ilro_multiturn import SimulatedSpring
 from tests.test_intake_graph import FakeProvider, payload, run, symptom
@@ -80,24 +85,23 @@ def test_work_category_replies_follow_saved_counts_until_handoff():
             "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요.",
         ),
         (
-            "잘 모르겠는데요",
+            "온수도 안 돼요",
             {"work_category": 0},
             "ASK_MORE_INFO",
-            "정확한 작업 종류는 몰라도 괜찮아요. 우선 상태 점검을 원하시나요, 수리를 원하시나요?",
+            "어렵게 생각 안 하셔도 돼요. 고장 난 걸 고치고 싶으신지, "
+            "이상이 없는지 봐 주길 원하시는지만 알려 주세요.",
         ),
         (
-            "몰라요",
+            "난방도 계속 안 돼요",
             {"work_category": 1},
             "ASK_MORE_INFO",
-            "어떤 작업이 필요한지 아직 판단하기 어려우신가요? "
-            "어려우시면 사장님 확인으로 연결할 수 있어요.",
+            "가까운 걸 골라 주세요: 고장 수리 / 상태 점검 / 보일러 교체",
         ),
         (
-            "뭐요",
+            "여전히 난방이 안 돼요",
             {"work_category": 2},
             "ESCALATE_TO_OWNER",
-            "작업 종류를 확인하기 어려워 사장님 확인이 필요해요. "
-            "남겨주신 증상과 요청을 바탕으로 상담을 이어가 주세요.",
+            WORK_ESCALATION_REPLY,
         ),
     ]
     for content, counts, action, reply in cases:
@@ -128,7 +132,7 @@ def test_other_field_counts_do_not_change_initial_work_category_question(count):
 
 
 @pytest.mark.parametrize("reason", ["auto_booking_off", "work_category", "manufacturer"])
-def test_handoff_reply_distinguishes_unknown_work_from_other_reasons(reason):
+def test_non_symptom_handoffs_explain_what_happens_next(reason):
     req = payload(ask_counts={"symptom": 2})
     provider = FakeProvider(text_facts=[symptom()])
     rules = load_rules()
@@ -143,15 +147,14 @@ def test_handoff_reply_distinguishes_unknown_work_from_other_reasons(reason):
     result = build_workflow(provider, rules).invoke({"request": req, "observations": []})["result"]
     assert result.nextAction.action == "ESCALATE_TO_OWNER"
     assert "symptom" not in result.nextAction.targetFieldKeys
-    if reason == "work_category":
-        assert result.reply.content == (
-            "작업 종류를 확인하기 어려워 사장님 확인이 필요해요. "
-            "남겨주신 증상과 요청을 바탕으로 상담을 이어가 주세요."
-        )
-    else:
-        assert result.reply.content == (
-            "사장님 확인이 필요한 내용입니다. 화면의 상담 연결 절차로 진행해 주세요."
-        )
+    assert (
+        result.reply.content
+        == {
+            "auto_booking_off": AUTO_BOOKING_OFF_REPLY,
+            "work_category": WORK_ESCALATION_REPLY,
+            "manufacturer": OWNER_CHECK_REPLY,
+        }[reason]
+    )
 
 
 @pytest.mark.parametrize("safety", [False, True])
@@ -162,9 +165,7 @@ def test_safety_or_direct_request_keeps_priority_over_symptom_handoff(safety):
     result = run(req, FakeProvider(safety=safety))
     assert result.nextAction.action == "ESCALATE_TO_OWNER"
     assert result.nextAction.ruleReason == ("SAFETY" if safety else "DONE")
-    assert result.reply.content == (
-        "사장님 확인이 필요한 내용입니다. 화면의 상담 연결 절차로 진행해 주세요."
-    )
+    assert result.reply.content == OWNER_CHECK_REPLY
 
 
 @pytest.mark.parametrize("field", ["symptom", "work_category"])

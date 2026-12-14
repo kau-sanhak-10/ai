@@ -1,0 +1,332 @@
+"""상담 흐름 보완: 알아듣지 못한 답 다시 묻기, 작업 유형 '몰라요'에 점검 제안, 상황별 넘김 문구."""
+
+import pytest
+
+from app.intake.contracts import Photo
+from app.intake.graph import (
+    AUTO_BOOKING_OFF_REPLY,
+    SCHEDULE_READY_REPLY,
+    SCHEDULE_REPEAT_REPLY,
+    WORK_ESCALATION_REPLY,
+)
+from app.intake.unclear_rules import (
+    GENERAL_REASK,
+    UNCLEAR_ESCALATION_REPLY,
+    UNCLEAR_REPLY_PREFIX,
+    is_unclear_reply,
+)
+from app.intake.work_category_rules import (
+    INSPECTION_SUGGESTION,
+    INSPECTION_SUGGESTION_REASK,
+    WORK_CATEGORY_QUESTION,
+    WORK_CATEGORY_REASK,
+    WORK_CATEGORY_RETRY_QUESTIONS,
+)
+from tests.test_intake_graph import FakeProvider, payload, run
+
+GREETING = (
+    "안녕하세요! 보일러 접수를 도와드리는 덕구예요.\n"
+    "접수에 필요한 내용을 차례로 여쭤볼게요.\n"
+    "현재 어떤 불편이 있으신가요?"
+)
+SYMPTOM_FIELD = {
+    "fieldKey": "symptom",
+    "value": "난방이 안 돼요",
+    "source": "CUSTOMER",
+    "status": "CONFIRMED",
+}
+
+
+def chat(*turns, ask_counts=None, automatic=True, categories=("REPAIR", "INSPECTION")):
+    """turns: (보낸 사람, 내용) 차례. 증상은 이미 확인된 상태로 둔다."""
+    messages = [
+        {
+            "messageId": 100 + i,
+            "sender": sender,
+            "content": content,
+            "createdAt": "2026-12-14T10:00:00+09:00",
+        }
+        for i, (sender, content) in enumerate(turns)
+    ]
+    return payload(
+        fields=[SYMPTOM_FIELD],
+        messages=messages,
+        ask_counts=ask_counts,
+        business={"activeWorkCategories": list(categories), "autoBookingEnabled": automatic},
+    )
+
+
+@pytest.mark.parametrize(
+    "text", ["엥", "뭐요", "뭐라고요?", "네?", "ㅋㅋㅋ", "?", "...", "무슨 말이에요?", "음"]
+)
+def test_meaningless_short_replies_are_unclear(text):
+    assert is_unclear_reply(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["네", "아니요", "몰라요", "잘 모르겠는데요", "수리요", "난방이 안 돼요", "어제부터요", ""],
+)
+def test_answers_with_meaning_are_not_unclear(text):
+    assert not is_unclear_reply(text)
+
+
+def test_screenshot_flow_unknown_work_type_gets_inspection_suggestion_not_same_question():
+    req = chat(
+        ("AI", WORK_CATEGORY_QUESTION),
+        ("CUSTOMER", "잘 모르겠는데요"),
+        ask_counts={"work_category": 0},
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.action == "ASK_MORE_INFO"
+    assert result.nextAction.targetFieldKeys == ["work_category"]
+    assert result.reply.content == INSPECTION_SUGGESTION
+
+
+@pytest.mark.parametrize("answer", ["몰라요", "모르겠어요", "잘 몰라요"])
+def test_plain_unknown_after_retry_question_also_gets_suggestion(answer):
+    req = chat(
+        ("AI", WORK_CATEGORY_RETRY_QUESTIONS[0]),
+        ("CUSTOMER", answer),
+        ask_counts={"work_category": 1},
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.reply.content == INSPECTION_SUGGESTION
+
+
+def test_unknown_model_name_is_not_unknown_work_type():
+    req = chat(
+        ("AI", WORK_CATEGORY_QUESTION),
+        ("CUSTOMER", "모델명은 몰라요"),
+        ask_counts={"work_category": 0},
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.reply.content != INSPECTION_SUGGESTION
+
+
+def test_suggestion_is_tried_once_even_at_question_limit():
+    req = chat(
+        ("AI", WORK_CATEGORY_RETRY_QUESTIONS[1]),
+        ("CUSTOMER", "몰라요"),
+        ask_counts={"work_category": 2},
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.action == "ASK_MORE_INFO"
+    assert result.reply.content == INSPECTION_SUGGESTION
+
+
+@pytest.mark.parametrize("answer", ["네", "좋아요", "네, 그렇게 해주세요"])
+def test_accepting_suggestion_confirms_inspection(answer):
+    req = chat(
+        ("AI", INSPECTION_SUGGESTION),
+        ("CUSTOMER", answer),
+        ask_counts={"work_category": 1},
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.workCategory.value == "INSPECTION"
+    assert result.workCategory.status == "CONFIRMED"
+    assert result.nextAction.action == "CHECK_SCHEDULE"
+
+
+def test_accepted_inspection_with_auto_booking_off_explains_schedule_handoff():
+    req = chat(
+        ("AI", INSPECTION_SUGGESTION),
+        ("CUSTOMER", "네"),
+        ask_counts={"work_category": 1},
+        automatic=False,
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.action == "ESCALATE_TO_OWNER"
+    assert result.reply.content == AUTO_BOOKING_OFF_REPLY
+
+
+def test_accepted_inspection_stays_on_later_turns():
+    req = chat(
+        ("AI", INSPECTION_SUGGESTION),
+        ("CUSTOMER", "네"),
+        ("AI", "접수된 정보를 바탕으로 방문 가능한 시간을 확인해 주세요."),
+        ("CUSTOMER", "내일 오후가 좋아요"),
+        ask_counts={"work_category": 1},
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.workCategory.value == "INSPECTION"
+    assert result.workCategory.status == "CONFIRMED"
+
+
+def test_naming_other_work_after_accepting_uses_new_answer():
+    req = chat(
+        ("AI", INSPECTION_SUGGESTION),
+        ("CUSTOMER", "네"),
+        ("AI", "접수된 정보를 바탕으로 방문 가능한 시간을 확인해 주세요."),
+        ("CUSTOMER", "아 그냥 수리로 해주세요"),
+        ask_counts={"work_category": 1},
+    )
+    result = run(req, FakeProvider(work_category="REPAIR"))
+    assert result.workCategory.value == "REPAIR"
+
+
+@pytest.mark.parametrize("answer", ["몰라요", "잘 모르겠어요", "아니요", "싫어요"])
+def test_unknown_or_refusal_after_suggestion_goes_to_owner(answer):
+    req = chat(
+        ("AI", INSPECTION_SUGGESTION),
+        ("CUSTOMER", answer),
+        ask_counts={"work_category": 1},
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.action == "ESCALATE_TO_OWNER"
+    assert result.reply.content == WORK_ESCALATION_REPLY
+
+
+def test_choosing_repair_after_suggestion_uses_repair():
+    req = chat(
+        ("AI", INSPECTION_SUGGESTION),
+        ("CUSTOMER", "수리요"),
+        ask_counts={"work_category": 1},
+    )
+    result = run(req, FakeProvider(work_category="REPAIR"))
+    assert result.workCategory.value == "REPAIR"
+    assert result.nextAction.action == "CHECK_SCHEDULE"
+
+
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [
+        (None, WORK_CATEGORY_QUESTION),
+        (0, WORK_CATEGORY_RETRY_QUESTIONS[0]),
+        (1, WORK_CATEGORY_RETRY_QUESTIONS[1]),
+    ],
+)
+def test_work_type_question_changes_wording_each_time(count, expected):
+    req = chat(
+        ("CUSTOMER", "보일러가 이상해요"),
+        ask_counts={} if count is None else {"work_category": count},
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.targetFieldKeys == ["work_category"]
+    assert result.reply.content == expected
+
+
+@pytest.mark.parametrize(
+    ("previous", "reask"),
+    [
+        (WORK_CATEGORY_QUESTION, WORK_CATEGORY_REASK),
+        (INSPECTION_SUGGESTION, INSPECTION_SUGGESTION_REASK),
+        (GREETING, GENERAL_REASK),
+    ],
+)
+def test_unclear_reply_reasks_without_using_question_count(previous, reask):
+    req = chat(("AI", previous), ("CUSTOMER", "엥"), ask_counts={"work_category": 1})
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.action == "ASK_MORE_INFO"
+    assert result.nextAction.targetFieldKeys == []
+    assert result.reply.content == f"{UNCLEAR_REPLY_PREFIX} {reask}"
+
+
+def test_unclear_reply_to_suggestion_reask_then_yes_confirms_inspection():
+    req = chat(
+        ("AI", INSPECTION_SUGGESTION),
+        ("CUSTOMER", "네?"),
+        ("AI", f"{UNCLEAR_REPLY_PREFIX} {INSPECTION_SUGGESTION_REASK}"),
+        ("CUSTOMER", "네"),
+        ask_counts={"work_category": 1},
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.workCategory.value == "INSPECTION"
+
+
+def test_second_unclear_reply_in_a_row_goes_to_owner():
+    req = chat(
+        ("AI", WORK_CATEGORY_QUESTION),
+        ("CUSTOMER", "엥"),
+        ("AI", f"{UNCLEAR_REPLY_PREFIX} {WORK_CATEGORY_REASK}"),
+        ("CUSTOMER", "뭐요"),
+        ask_counts={"work_category": 0},
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.action == "ESCALATE_TO_OWNER"
+    assert result.nextAction.ruleReason == "LOW_CONFIDENCE"
+    assert result.reply.content == UNCLEAR_ESCALATION_REPLY
+
+
+def test_unclear_text_with_photo_is_left_to_photo_analysis():
+    req = chat(("AI", GREETING), ("CUSTOMER", "?"))
+    req = req.model_copy(
+        update={
+            "photos": [
+                Photo(photoId=56, messageId=101, imageUrl="https://example.org/temporary.png")
+            ]
+        }
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert not result.reply.content.startswith(UNCLEAR_REPLY_PREFIX)
+
+
+@pytest.mark.parametrize("text", ["ㅇㅇ", "ㅇㅋ", "ㄴㄴ", "ㅇㅇㅇ", "ㅇㅋ!"])
+def test_chat_shorthand_yes_no_is_not_unclear(text):
+    assert not is_unclear_reply(text)
+
+
+@pytest.mark.parametrize("answer", ["ㅇㅇ", "ㅇㅋ"])
+def test_chat_shorthand_yes_accepts_suggestion(answer):
+    req = chat(
+        ("AI", INSPECTION_SUGGESTION),
+        ("CUSTOMER", answer),
+        ask_counts={"work_category": 1},
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.workCategory.value == "INSPECTION"
+    assert result.nextAction.action == "CHECK_SCHEDULE"
+
+
+def test_chat_shorthand_no_refuses_suggestion():
+    req = chat(
+        ("AI", INSPECTION_SUGGESTION),
+        ("CUSTOMER", "ㄴㄴ"),
+        ask_counts={"work_category": 1},
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.action == "ESCALATE_TO_OWNER"
+    assert result.reply.content == WORK_ESCALATION_REPLY
+
+
+@pytest.mark.parametrize("previous", [WORK_CATEGORY_QUESTION, WORK_CATEGORY_RETRY_QUESTIONS[0]])
+def test_business_without_inspection_gets_owner_check_instead_of_suggestion(previous):
+    req = chat(
+        ("AI", previous),
+        ("CUSTOMER", "몰라요"),
+        ask_counts={"work_category": 0},
+        categories=("REPAIR",),
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.action == "ESCALATE_TO_OWNER"
+    assert result.reply.content == WORK_ESCALATION_REPLY
+    assert result.reply.content != INSPECTION_SUGGESTION
+
+
+def test_schedule_ready_points_to_visit_screen():
+    req = chat(("AI", WORK_CATEGORY_QUESTION), ("CUSTOMER", "수리요"))
+    result = run(req, FakeProvider(work_category="REPAIR"))
+    assert result.nextAction.action == "CHECK_SCHEDULE"
+    assert result.reply.content == SCHEDULE_READY_REPLY
+
+
+@pytest.mark.parametrize(
+    "previous",
+    [
+        SCHEDULE_READY_REPLY,
+        SCHEDULE_REPEAT_REPLY,
+        "접수된 정보를 바탕으로 방문 가능한 시간을 확인해 주세요.",
+    ],
+)
+@pytest.mark.parametrize("answer", ["오늘 4시쯤 가능한가요", "?", "뭐소리야"])
+def test_schedule_reply_is_not_repeated_word_for_word(previous, answer):
+    req = chat(
+        ("AI", WORK_CATEGORY_QUESTION),
+        ("CUSTOMER", "수리요"),
+        ("AI", previous),
+        ("CUSTOMER", answer),
+        ask_counts={"work_category": 0},
+    )
+    result = run(req, FakeProvider(work_category="REPAIR"))
+    assert result.nextAction.action == "CHECK_SCHEDULE"
+    assert result.reply.content == SCHEDULE_REPEAT_REPLY
