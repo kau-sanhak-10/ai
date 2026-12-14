@@ -1,4 +1,5 @@
 import hashlib
+from collections import Counter
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -8,6 +9,7 @@ from PIL import Image
 from app.core.config import Settings
 from app.intake import optics, photo_vision
 from app.intake.contracts import Photo
+from app.intake.optics.controller_route import _select
 from app.intake.optics.families import family_for, normalize, table
 from app.intake.optics.learned_display import display_code
 from app.intake.optics.normal_lamps import _small_panel
@@ -63,6 +65,34 @@ def test_nameplate_does_not_complete_an_unknown_model_from_a_near_match():
         assert fields["model"].value == expected
         if not expected:
             assert fields["model"].unconfirmedReason == "PHOTO_UNREADABLE"
+
+
+def test_small_controller_fragment_requires_one_enclosure_and_one_separate_display():
+    button = {"class": "boiler_controller", "bbox": (0.55, 0.5, 0.7, 0.6), "score": 0.6}
+    panel = dict(button, bbox=(0.03, 0.03, 0.95, 0.95), score=0.9)
+    lcd = {"class": "display", "bbox": (0.15, 0.15, 0.45, 0.4), "score": 0.8}
+
+    def select(rows, devices, screens):
+        return _select(
+            rows,
+            lambda: devices,
+            lambda: screens,
+            PhotoReader._inside,
+            Counter(),
+            recover_conflict=True,
+        )
+
+    assert select([button], [panel], [lcd]) == [panel, lcd]
+    for devices, screens in [
+        ([panel, panel], [lcd]),
+        ([panel], [lcd, lcd]),
+        ([dict(panel, score=0.7)], [lcd]),
+        ([dict(panel, bbox=(0.1, 0.1, 0.5, 0.45))], [lcd]),
+        ([panel], [dict(lcd, bbox=button["bbox"])]),
+    ]:
+        assert select([button], devices, screens) == [button]
+    for extra in (button, {**button, "class": "gas_meter"}, {**button, "class": "ac_remote"}):
+        assert select([button, extra], [panel], [lcd]) == [button, extra]
 
 
 def test_reframe_only_one_small_ambiguous_panel_with_its_own_display():

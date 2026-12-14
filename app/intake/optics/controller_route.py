@@ -23,7 +23,19 @@ def _select(
         and strong.count("boiler_body") == 1
         and "ac_remote" not in strong
     )
-    if (blockers and not conflict) or strong.count("ac_remote") > 1:
+    # A button can be mistaken for the whole controller in a close-up.
+    fragment = None
+    if (
+        recover_conflict
+        and blockers == {"boiler_controller"}
+        and strong.count("boiler_controller") == 1
+        and "ac_remote" not in strong
+    ):
+        panel = next(d for d in original if d["class"] == "boiler_controller" and d["score"] >= 0.5)
+        x, y, u, v = panel["bbox"]
+        if panel["score"] < 0.75 and (u - x) * (v - y) < 0.10:
+            fragment = panel["bbox"]
+    if (blockers and not conflict and fragment is None) or strong.count("ac_remote") > 1:
         counts["generic_guard"] += 1
         return original
     counts["considered"] += 1
@@ -36,6 +48,7 @@ def _select(
         len(nested) == 2
         and disambiguate
         and not conflict
+        and fragment is None
         and all(inside(row["bbox"], found[0]["bbox"]) for row in nested)
     ):
         chosen = disambiguate(nested)
@@ -45,6 +58,17 @@ def _select(
     if len(nested) != 1 or not inside(nested[0]["bbox"], found[0]["bbox"]):
         counts["no_unique_nested_display"] += 1
         return original
+    if fragment is not None:
+        # One stronger enclosure must surround both the button and a disjoint display.
+        screen = nested[0]["bbox"]
+        ctrl = found[0]
+        if (
+            ctrl["score"] < 0.85
+            or not inside(fragment, ctrl["bbox"])
+            or not any(fragment[i] >= screen[i + 2] or screen[i] >= fragment[i + 2] for i in (0, 1))
+        ):
+            return original
+        original = [d for d in original if d["class"] != "boiler_controller"]
     if conflict:
         body = next(
             d["bbox"] for d in original if d["class"] == "boiler_body" and d["score"] >= 0.5
