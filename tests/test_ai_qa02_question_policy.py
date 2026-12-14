@@ -63,8 +63,72 @@ def test_other_field_counts_do_not_change_initial_symptom_question(count):
     )
 
 
+def test_work_category_replies_follow_saved_counts_until_handoff():
+    db = SimulatedSpring(
+        fields={
+            "symptom": ExistingField(
+                fieldKey="symptom", value="난방이 안 돼요", source="CUSTOMER", status="CONFIRMED"
+            )
+        }
+    )
+    cases = [
+        (
+            "난방이 안 돼요",
+            {},
+            "ASK_MORE_INFO",
+            "어떤 작업을 원하시는지 알려주실 수 있을까요? (점검, 수리, 교체 등) "
+            "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요.",
+        ),
+        (
+            "잘 모르겠는데요",
+            {"work_category": 0},
+            "ASK_MORE_INFO",
+            "정확한 작업 종류는 몰라도 괜찮아요. 우선 상태 점검을 원하시나요, 수리를 원하시나요?",
+        ),
+        (
+            "몰라요",
+            {"work_category": 1},
+            "ASK_MORE_INFO",
+            "어떤 작업이 필요한지 아직 판단하기 어려우신가요? "
+            "어려우시면 사장님 확인으로 연결할 수 있어요.",
+        ),
+        (
+            "뭐요",
+            {"work_category": 2},
+            "ESCALATE_TO_OWNER",
+            "작업 종류를 확인하기 어려워 사장님 확인이 필요해요. "
+            "남겨주신 증상과 요청을 바탕으로 상담을 이어가 주세요.",
+        ),
+    ]
+    for content, counts, action, reply in cases:
+        db.add_customer_message(content)
+        req = db.make_request()
+        assert req.askCounts == counts
+        result = run(req, FakeProvider(work_category=None))
+        assert result.nextAction.action == action
+        assert result.nextAction.targetFieldKeys == (
+            ["work_category"] if action == "ASK_MORE_INFO" else []
+        )
+        assert result.reply.content == reply
+        assert db.apply_result(result) == "APPLIED"
+    assert db.ask_counts == {"work_category": 2}
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_other_field_counts_do_not_change_initial_work_category_question(count):
+    result = run(
+        payload(ask_counts={"symptom": count, "model": count}),
+        FakeProvider(text_facts=[symptom()], work_category=None),
+    )
+    assert result.nextAction.targetFieldKeys == ["work_category"]
+    assert result.reply.content == (
+        "어떤 작업을 원하시는지 알려주실 수 있을까요? (점검, 수리, 교체 등) "
+        "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
+    )
+
+
 @pytest.mark.parametrize("reason", ["auto_booking_off", "work_category", "manufacturer"])
-def test_non_symptom_handoffs_keep_existing_reply(reason):
+def test_handoff_reply_distinguishes_unknown_work_from_other_reasons(reason):
     req = payload(ask_counts={"symptom": 2})
     provider = FakeProvider(text_facts=[symptom()])
     rules = load_rules()
@@ -79,9 +143,15 @@ def test_non_symptom_handoffs_keep_existing_reply(reason):
     result = build_workflow(provider, rules).invoke({"request": req, "observations": []})["result"]
     assert result.nextAction.action == "ESCALATE_TO_OWNER"
     assert "symptom" not in result.nextAction.targetFieldKeys
-    assert result.reply.content == (
-        "사장님 확인이 필요한 내용입니다. 화면의 상담 연결 절차로 진행해 주세요."
-    )
+    if reason == "work_category":
+        assert result.reply.content == (
+            "작업 종류를 확인하기 어려워 사장님 확인이 필요해요. "
+            "남겨주신 증상과 요청을 바탕으로 상담을 이어가 주세요."
+        )
+    else:
+        assert result.reply.content == (
+            "사장님 확인이 필요한 내용입니다. 화면의 상담 연결 절차로 진행해 주세요."
+        )
 
 
 @pytest.mark.parametrize("safety", [False, True])

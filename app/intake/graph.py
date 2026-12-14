@@ -668,10 +668,22 @@ def build_workflow(
                 elif state.get("workCategoryFollowup") == "ASK_VISIT_PURPOSE":
                     content = VISIT_PURPOSE_QUESTION
                 else:
-                    content = (
-                        "어떤 작업을 원하시는지 알려주실 수 있을까요? (점검, 수리, 교체 등) "
-                        "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
-                    )
+                    followup_count = state["request"].askCounts.get("work_category", -1)
+                    if followup_count == 0:
+                        content = (
+                            "정확한 작업 종류는 몰라도 괜찮아요. "
+                            "우선 상태 점검을 원하시나요, 수리를 원하시나요?"
+                        )
+                    elif followup_count >= 1:
+                        content = (
+                            "어떤 작업이 필요한지 아직 판단하기 어려우신가요? "
+                            "어려우시면 사장님 확인으로 연결할 수 있어요."
+                        )
+                    else:
+                        content = (
+                            "어떤 작업을 원하시는지 알려주실 수 있을까요? (점검, 수리, 교체 등) "
+                            "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
+                        )
             elif target == "symptom":
                 # 최초 질문을 제외한 횟수이므로 0부터 첫 보완 문구를 사용한다.
                 followup_count = state["request"].askCounts.get("symptom", -1)
@@ -708,6 +720,15 @@ def build_workflow(
                 content = (
                     "지금은 증상을 확인하기 어려워 사장님 확인이 필요해요. "
                     "남겨주신 내용을 바탕으로 상담을 이어가 주세요."
+                )
+            elif (
+                action.ruleReason == "LOW_CONFIDENCE"
+                and target is None
+                and state["workCategory"].status == "UNCONFIRMED"
+            ):
+                content = (
+                    "작업 종류를 확인하기 어려워 사장님 확인이 필요해요. "
+                    "남겨주신 증상과 요청을 바탕으로 상담을 이어가 주세요."
                 )
             else:
                 content = "사장님 확인이 필요한 내용입니다. 화면의 상담 연결 절차로 진행해 주세요."
