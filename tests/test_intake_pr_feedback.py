@@ -295,8 +295,10 @@ def test_field_evidence_does_not_imply_whole_photo_is_processed():
 def test_symptom_needs_a_target_and_observed_state(value, specific):
     assert is_specific_symptom(value) is specific
     req = payload()
-    req.messages[0].content = value
-    result = run(req, FakeProvider(text_facts=[{**symptom(), "value": value}]))
+    req.messages[0].content = f"수리요, {value}"
+    result = run(
+        req, FakeProvider(text_facts=[{**symptom(), "value": value, "observedText": value}])
+    )
     fact = result.facts[0]
     assert fact.value == value
     assert fact.status == ("CONFIRMED" if specific else "UNCONFIRMED")

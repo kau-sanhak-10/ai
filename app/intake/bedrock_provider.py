@@ -1,5 +1,6 @@
 """Bedrock Converse 기반 Claude 어댑터. AWS 인증·리전은 SDK 기본 설정을 따른다."""
 
+import logging
 import time
 from collections.abc import Callable
 from contextlib import closing
@@ -9,7 +10,8 @@ import anyio
 import boto3.session
 from botocore.config import Config
 
-from app.intake.contracts import Photo, Understanding
+from app.common.errors import BusinessException, ErrorCode
+from app.intake.contracts import Photo, PhotoGuidance, Understanding
 from app.intake.providers import ModelOutput, StructuredExtractionProvider
 
 TOOL_NAME = "submit_extraction"
@@ -46,7 +48,21 @@ class BedrockExtractionProvider(StructuredExtractionProvider):
     async def aanalyze_image(self, photo: Photo) -> Understanding | None:
         if self._photo_analyzer is None:
             return None
-        return await anyio.to_thread.run_sync(self.analyze_image, photo, abandon_on_cancel=True)
+        # 사진 판독에만 제한을 둬서 텍스트 판단과 답변을 마칠 시간을 남긴다.
+        try:
+            with anyio.fail_after(max(0, self._remaining() - min(1, self.timeout_seconds / 4))):
+                return await anyio.to_thread.run_sync(
+                    self.analyze_image, photo, abandon_on_cancel=True
+                )
+        except Exception as exc:
+            if isinstance(exc, BusinessException) and exc.error_code == ErrorCode.INVALID_INPUT:
+                raise
+            logging.getLogger(__name__).warning("사진 판독 실패: %s", type(exc).__name__)
+            return Understanding(
+                photoGuidance=PhotoGuidance(
+                    photoId=photo.photoId, target="UNKNOWN", reason="ANALYSIS_FAILED"
+                )
+            )
 
     def _invoke(self, instructions: str, content: list[dict]) -> dict:
         if any(entry["type"] != "input_text" for entry in content):

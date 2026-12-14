@@ -175,7 +175,7 @@ def test_corrupt_photo_preserves_text_and_does_not_force_handoff(monkeypatch):
     infer = Mock(side_effect=AssertionError("invalid image bytes must not reach the models"))
     monkeypatch.setattr("app.intake.photo_vision._engines", infer)
     request = payload(photos=[{"photoId": 27, "messageId": 900, "imageUrl": URL}])
-    request.messages[0].content = "온수가 안 나와요."
+    request.messages[0].content = "수리요. 온수가 안 나와요."
     headers = {"X-Internal-Key": "internal-test-key"}
     path = "/internal/v1/inquiries/analyze"
     client = TestClient(create_app())
@@ -221,9 +221,12 @@ def test_photo_timeout_does_not_wait_for_running_ocr(monkeypatch):
             headers={"X-Internal-Key": "internal-test-key"},
         )
         assert started.is_set() and not finished.is_set()
-        assert response.status_code == 504
-        assert response.json()["code"] == "AI_MODEL_TIMEOUT"
-        assert response.json()["result"] is None
+        assert response.status_code == 200
+        result = response.json()["result"]
+        assert result["photoGuidance"][0]["reason"] == "ANALYSIS_FAILED"
+        assert result["nextAction"]["targetFieldKeys"] == ["symptom"]
+        assert "사진을 분석하지 못했어요" in result["reply"]["content"]
+        assert not result["facts"]
     finally:
         release.set()
         if started.is_set():

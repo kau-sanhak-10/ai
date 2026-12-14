@@ -19,6 +19,14 @@ _LEGACY_VISIT_PURPOSE_QUESTIONS = (
     "방문을 원하시는군요. 상태 점검을 원하시나요, 수리를 원하시나요? "
     "어떤 작업이 필요한지 모르시면 사장님 확인으로 연결할 수 있어요.",
 )
+REPAIR_QUESTION = (
+    "어떤 작업을 원하시나요? 수리가 필요하면 ‘수리’, "
+    "판단하기 어려우면 ‘잘 모르겠어요’라고 답해 주세요."
+)
+REPAIR_SUGGESTION = (
+    "수리 방문이 가능한 시간을 찾아볼까요? "
+    "‘네’라고 하시면 일정을 알아보고, ‘아니요’라고 하시면 사장님께 확인을 부탁드릴게요."
+)
 WORK_CATEGORY_QUESTION = (
     "어떤 작업을 원하시는지 알려주실 수 있을까요? (점검, 수리, 교체 등) "
     "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
@@ -42,13 +50,19 @@ WORK_CATEGORY_REASK = (
 INSPECTION_SUGGESTION_REASK = (
     "먼저 방문해서 상태를 점검하는 걸로 접수해도 될까요? '네' 또는 '아니요'로 알려 주세요."
 )
-_WORK_QUESTIONS = (WORK_CATEGORY_QUESTION, *WORK_CATEGORY_RETRY_QUESTIONS, WORK_CATEGORY_REASK)
+_WORK_QUESTIONS = (
+    WORK_CATEGORY_QUESTION,
+    REPAIR_QUESTION,
+    *WORK_CATEGORY_RETRY_QUESTIONS,
+    WORK_CATEGORY_REASK,
+)
 _SUGGESTIONS = (INSPECTION_SUGGESTION, INSPECTION_SUGGESTION_REASK)
 WorkCategoryFollowup = Literal[
     "ASK_INSPECTION_REPAIR",
     "ASK_VISIT_PURPOSE",
     "SUGGEST_INSPECTION",
     "INSPECTION_ACCEPTED",
+    "REPAIR_ACCEPTED",
     "OWNER_CHECK",
     "UNRESOLVED",
 ]
@@ -151,6 +165,16 @@ def inspection_suggestion_followup(messages: list[Message]) -> WorkCategoryFollo
     )
     if previous_reply is None or previous_reply.sender == "OWNER":
         return None
+    if previous_reply.content.endswith(REPAIR_SUGGESTION):
+        if _accepts(latest) or re.fullmatch(r"수리(?:요|해주세요)?[.!]*", latest):
+            return "REPAIR_ACCEPTED"
+        if (
+            doesnt_know_work(latest)
+            or _SHORT_REFUSAL.fullmatch(latest)
+            or re.search(r"^(?:아니|아뇨|싫)|취소|사장님", latest)
+        ):
+            return "OWNER_CHECK"
+        return None
     if is_inspection_suggestion(previous_reply.content):
         if _is_single_work_request(latest):
             return None
@@ -178,6 +202,11 @@ def inspection_suggestion_followup(messages: list[Message]) -> WorkCategoryFollo
             if _WORK_WORD.search(text) or doesnt_know_work(text):
                 return None
             continue
+        if message.content.endswith(REPAIR_SUGGESTION):
+            answer = messages[i + 1]
+            if answer.sender == "CUSTOMER" and _accepts(re.sub(r"\s+", "", answer.content)):
+                return "REPAIR_ACCEPTED"
+            return None
         if is_inspection_suggestion(message.content):
             answer = next((m for m in messages[i + 1 :] if m.sender == "CUSTOMER"), None)
             accepted = answer is not None and _accepts(re.sub(r"\s+", "", answer.content))
@@ -316,11 +345,32 @@ def _has_target(pattern: re.Pattern[str], text: str) -> bool:
 def normalize_work_category(
     category: CategoryDecision, messages: list[Message]
 ) -> CategoryDecision:
-    """확정된 REPLACEMENT 후보만 검사한다. 미확인 후보를 임의로 확정하지 않는다.
+    """점검·수리 선택과 교체 대상을 고객 발화로 검증한다. 미확인 후보를 임의로 확정하지 않는다.
 
     최신 고객의 명시적 교체 대상부터 본다. 단순 후속 답변이면 앞선 고객의 대상 근거를
     재사용하며 AI/OWNER 문구는 근거로 쓰지 않는다. 유한한 규칙 밖의 대상은 다시 확인한다.
     """
+    if category.value in {"INSPECTION", "REPAIR", "LEAK"} and category.status == "CONFIRMED":
+        # 증상을 설명한 것만으로 점검·수리를 선택한 것은 아니다. AI가 나열한 선택지도 제외.
+        evidence = {
+            "REPAIR": r"수리|고쳐|고치|보수",
+            "INSPECTION": r"점검|살펴|봐주|봐줘|확인해|진단",
+            "LEAK": r"누수",
+        }[category.value]
+        for message in reversed(messages):
+            if message.sender != "CUSTOMER":
+                continue
+            text = _work_selection(re.sub(r"[^\S\n]+", "", message.content))
+            for clause in reversed(re.split(r"[.!?。！？,，;；\n]+|지만|(?<=없고)", text)):
+                if re.search(evidence, clause) or (
+                    category.value == "REPAIR" and _has_target(_PART_REPLACEMENT, clause)
+                ):
+                    if _REJECTED_WORK.search(clause) or has_work_uncertainty(clause):
+                        return CategoryDecision(value=None, status="UNCONFIRMED")
+                    if category.value == "LEAK" and not _is_single_work_request(clause):
+                        continue
+                    return category
+        return CategoryDecision(value=None, status="UNCONFIRMED")
     if category.value != "REPLACEMENT" or category.status != "CONFIRMED":
         return category
     for message in reversed(messages):
