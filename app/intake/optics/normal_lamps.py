@@ -25,6 +25,30 @@ def _small_panel(boxes, inside):
     return box if len(screens) == 1 else None
 
 
+def _inspection_digits(tokens, screen, inside):
+    from app.intake.vision_rules import known_makers
+    from app.intake.vision_text import NEGATIVE
+
+    text = " ".join(t["text"] for t in tokens)
+    if NEGATIVE.search(text) or known_makers(text) != {"KD_NAVIEN"}:
+        return None
+    words = [t for t in tokens if inside(t["bbox"], screen, margin=0)]
+    # Reject temperatures, competing digits, stray print and partial reads.
+    if len(words) != 4 or not all(t["complete"] and t["score"] >= 0.85 for t in words):
+        return None
+    logo, number, left, right = sorted(words, key=lambda t: t["bbox"][1])
+    if (
+        known_makers(logo["text"]) != {"KD_NAVIEN"}
+        or number["score"] < 0.95
+        or not re.fullmatch(r"[0-9]{2,3}", number["text"])
+        or {left["text"], right["text"]} != {"운전", "점검"}
+        or logo["bbox"][3] >= number["bbox"][1]
+        or number["bbox"][3] >= left["bbox"][1]
+    ):
+        return None
+    return number
+
+
 def possible(result, strong):
     if result.get("photo_type") not in {"BODY", "CONTROLLER"}:
         return None
@@ -182,6 +206,26 @@ def install_normal_lamps(
                 return candidate_result
         if operation and dr100_contradiction(result, local, image, remaining):
             return {**result, "error_code": None, "display_text": None}
+        if (
+            result["photo_type"] == "UNKNOWN"
+            and not result.get("error_code")
+            and len(args) >= 4
+            and {"운전", "점검"}.issubset(t["text"] for t in local["tokens"])
+            and not any(r["class"] in GUARDED and r["score"] >= 0.50 for r in local["boxes"])
+            and (remaining() or 0) >= 4
+        ):
+            code = inspection_code(image, local["tokens"], args[1], args[3])
+            if code:
+                return {
+                    **result,
+                    "photo_type": "CONTROLLER",
+                    "manufacturer": "KD_NAVIEN",
+                    "manufacturer_evidence": "CONTROLLER_LOGO",
+                    "display_text": code,
+                    "error_code": code,
+                    "guidance": None,
+                    "note": None,
+                }
         maybe = possible(result, local["boxes"])
         if not maybe or not local["tokens"] or (remaining() or 0.0) < 1.0:
             return result
@@ -228,6 +272,24 @@ def install_normal_lamps(
         # Do not change the type, model or normality; the optical evidence only
         # invalidates this code.
         return {**result, "error_code": None, "display_text": None}
+
+    def inspection_code(image, tokens, state, glyph):
+        from .partial_lcd import expand
+
+        screens = vision._display_detections(image, display)
+        if len(screens) != 1 or screens[0]["class"] != "display" or screens[0]["score"] < 0.75:
+            return None
+        region = screens[0]["bbox"]
+        number = _inspection_digits(tokens, region, vision._inside)
+        if not number or not inspect_lamps(image, tokens, lamp, geo, controller=region).get(
+            "saturated_inspection"
+        ):
+            return None
+        box = expand(number["bbox"], 0.15)
+        code = number["text"]
+        if vision.recognize_display(state, image, box, glyph) == ("ERROR", code):
+            return code
+        return None
 
     def dr100_contradiction(result, local, image, remaining):
         # Only corroborate the already selected controller route. No new code or device is emitted.

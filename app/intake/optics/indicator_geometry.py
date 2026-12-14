@@ -101,12 +101,24 @@ def inspect_lamps(image, tokens, model, geometry, *, controller=None):
         pixels = torch.stack([pixel_tile(image, boxes[k]) for k in roles]).float() / 255.0
     except ValueError:
         return {"decision": "insufficient_pixels", "boxes": boxes}
+    # A clipped LED core appears white; the colour model can prefer its red
+    # reflection in the adjacent, unlit window. Require a separate red halo.
+    operation, inspection = pixels
+    red, green, blue = inspection
+    white = (inspection.amin(0) >= 0.90).float().mean()
+    halo = (red > 0.75) & (green < 0.40) & (blue < 0.75)
+    saturated_inspection = (
+        0.10 <= white < 0.45
+        and halo.float().mean() >= 0.10
+        and (operation.amin(0) > 0.40).float().mean() < 0.05
+    )
     probabilities = dict(zip(roles, model(pixels).sigmoid().tolist(), strict=True))
     contradiction = probabilities["operation"] >= 0.90 and probabilities["inspection"] <= 0.10
     return dict(
         decision="contradiction" if contradiction else "no_contradiction",
         boxes=boxes,
         probabilities=probabilities,
+        saturated_inspection=bool(saturated_inspection),
     )
 
 

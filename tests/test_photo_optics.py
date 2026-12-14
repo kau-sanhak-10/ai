@@ -12,7 +12,7 @@ from app.intake.contracts import Photo
 from app.intake.optics.controller_route import _select
 from app.intake.optics.families import family_for, normalize, table
 from app.intake.optics.learned_display import display_code
-from app.intake.optics.normal_lamps import _small_panel
+from app.intake.optics.normal_lamps import _inspection_digits, _small_panel
 from app.intake.optics.reader import PhotoReader, _lcd_word
 from app.intake.optics.scope_output import install_scope_output
 from app.intake.vision_rules import MODEL_LABEL
@@ -93,6 +93,24 @@ def test_small_controller_fragment_requires_one_enclosure_and_one_separate_displ
         assert select([button], devices, screens) == [button]
     for extra in (button, {**button, "class": "gas_meter"}, {**button, "class": "ac_remote"}):
         assert select([button, extra], [panel], [lcd]) == [button, extra]
+
+
+def test_inspection_retry_requires_one_logo_and_one_complete_code_above_both_lamps():
+    screen = (0.2, 0.1, 0.8, 0.85)
+    logo = dict(text="경동 나비엔", bbox=(0.3, 0.2, 0.7, 0.25), score=0.94, complete=True)
+    code = dict(logo, text="03", bbox=(0.4, 0.3, 0.6, 0.5), score=0.99)
+    left = dict(logo, text="운전", bbox=(0.3, 0.6, 0.4, 0.7))
+    right = dict(logo, text="점검", bbox=(0.6, 0.6, 0.7, 0.7))
+
+    def read(*tokens):
+        return _inspection_digits(tokens, screen, PhotoReader._inside)
+
+    assert read(right, left, code, logo) == code
+    for token in (dict(code, text="29℃"), dict(code, complete=False), dict(code, score=0.8)):
+        assert read(logo, token, left, right) is None
+    assert read(logo, code, left) is None
+    assert read(logo, code, left, right, code) is None
+    assert read(logo, code, left, right, dict(logo, text="귀뚜라미", bbox=(0, 0, 0.1, 0.1))) is None
 
 
 def test_reframe_only_one_small_ambiguous_panel_with_its_own_display():
