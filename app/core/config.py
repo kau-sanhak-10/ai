@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     photo_yolo_model: Path | None = None
     photo_yolo_prompts: Path | None = None
     photo_ocr_models_dir: Path | None = None
+    photo_optics_dir: Path | None = None
     photo_cpu_threads: int = Field(default=2, ge=1)
     # Spring 시도당 30초보다 짧게 유지한다. 문자·사진 전체가 공유하고 내부 재시도는 없다.
     intake_timeout_seconds: float = Field(default=25.0, gt=0, lt=30)
@@ -56,6 +57,7 @@ class Settings(BaseSettings):
                 self.photo_yolo_model,
                 self.photo_ocr_models_dir,
                 self.photo_yolo_prompts,
+                self.photo_optics_dir,
             )
         ) and not all((self.photo_s3_bucket, self.photo_yolo_model, self.photo_ocr_models_dir)):
             raise ValueError("사진 분석에는 S3 버킷, YOLO 모델, OCR 모델 경로가 필요합니다")

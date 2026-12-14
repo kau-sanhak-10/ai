@@ -10,6 +10,36 @@ Spring은 기존 내부 문의 분석 API에 `photoId`와 비공개 S3의 서명
 - 고객 문장과 새 사진이 함께 오면 Bedrock 텍스트 분석과 로컬 사진 분석을 동시에 시작한다. 여러 사진은 메모리 사용을 제한하기 위해 순차 처리한다. 전체 분석에는 25초 제한을 적용한다.
 - 판독 실패 시 `photoGuidance`에 사진 ID·대상(라벨/표시창/판별 불가)·사유(대상 미확인/작은 글씨/초점 조정 권장/그 외 미확인)를 남긴다. Spring은 추가 필드를 원본 결과 이력에 보존하며, 일반 고객 답변에는 해당 턴의 새 사진에 대한 판독 상태를 한 번 설명한다. 이 설명에 재촬영 요청은 덧붙이지 않는다. 실제 보완 질문은 `nextAction.action`과 `targetFieldKeys`로 식별하고, 문자·사진 방식에 관계없이 같은 항목의 `askCounts`에 합산해야 한다. `processedPhotoIds`는 분석 완료 이력이며 질문 횟수가 아니다. 안전·이관·예약 판단은 `photoGuidance`로 바꾸지 않는다. AI-QA-02의 역할 구분과 백엔드 수정 사항은 [질문 횟수 점검 문서](AI_QA02_question_policy.md)를 따른다.
 
+## 15개 모델군 판독기 (선택 기능)
+
+기존 사진 설정은 그대로 둔다. `PHOTO_OPTICS_DIR`가 비어 있으면 기존 경로로 실행한다.
+별도 배포하는 팀 내부 파일을 읽기 전용으로 마운트하고 Dev에서만
+`PHOTO_OPTICS_DIR=/models/vision-191`을 지정한다. 새 판독기는 지정한 폴더 안의
+YOLO·한글 OCR·LCD 가중치만 사용한다. 시작 시 등록된 목록과 파일별 SHA-256이
+하나라도 다르면 가중치를 읽지 않고 기동을 중단한다. 원본 사진과 모델은 Git에 올리지 않는다.
+
+- 본체 명판: 모델명 표제와 값의 위치를 대조한다. 지원 목록 밖의 표기는 가까운 모델로 바꾸지 않는다.
+- 표시창: 오류 상태와 글자 판독을 분리한다. 온도 일부일 수 있는 한 자리 숫자는 단독으로 확정하지 않는다.
+- 검증: 기존 검사 사진과 처음 접한 실물 사진을 구분하고, 오류코드 전체 일치와 정상 화면의 오인 건수를 별도로 집계한다. 미판독·시간 초과도 분모에 포함한다.
+- 활성화 전: Dev와 같은 메모리 한도에서 연속 요청과 사진 두 장 접수를 시험한다. Dev에서만 먼저 Spring 저장과 사장님 조회를 확인한다. 전환을 취소하려면 새 설정만 해제한 뒤 다시 배포한다.
+
+로컬 검증 조건은 Linux CPU 2개, 메모리 1.5 GiB, 스왑 없음, 워커 1개와 아래 프로세스 시작 환경이다.
+기존 설정이나 운영 환경의 기본값으로 적용하지 않는다. 메모리 한도에 근접하거나 시간 초과가 있으면 배포를 보류한다.
+
+```dotenv
+PHOTO_CPU_THREADS=1
+OPENBLAS_NUM_THREADS=1
+OMP_NUM_THREADS=1
+MKL_NUM_THREADS=1
+NUMEXPR_NUM_THREADS=1
+OMP_WAIT_POLICY=PASSIVE
+KMP_BLOCKTIME=0
+ONEDNN_PRIMITIVE_CACHE_CAPACITY=128
+MALLOC_ARENA_MAX=2
+MALLOC_MMAP_THRESHOLD_=131072
+MALLOC_TRIM_THRESHOLD_=131072
+```
+
 ## Dev 실행
 
 ```sh

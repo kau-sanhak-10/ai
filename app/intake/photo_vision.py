@@ -102,8 +102,11 @@ def decode_photo(data: bytes) -> Image.Image | None:
                 or original.width * original.height > MAX_PIXELS
             ):
                 raise BusinessException(ErrorCode.INVALID_INPUT)
+            # 방향 보정은 복사본을 만든다. 32MP 원본 두 장이 동시에 남지 않도록 먼저 줄인다.
+            original.thumbnail((2048, 2048))
             image = ImageOps.exif_transpose(original)
-            image.thumbnail((2048, 2048))
+            if image.mode == "RGB" and "transparency" not in image.info:
+                return image
             rgb = Image.new("RGB", image.size, "white")
             rgba = image.convert("RGBA")
             rgb.paste(rgba, mask=rgba.getchannel("A"))
@@ -395,6 +398,10 @@ def analyze_photo(
                     photoId=photo.photoId, target="UNKNOWN", reason="FILE_UNREADABLE"
                 )
             )
+        if settings.photo_optics_dir:
+            from app.intake.optics import load
+
+            return load(settings.photo_optics_dir)(image, photo.photoId, remaining)
         detector, reader = _engines(
             settings.photo_yolo_model,
             settings.photo_yolo_prompts,
@@ -410,6 +417,11 @@ def analyze_photo(
 
 def warm_vision(settings: Settings) -> None:
     assert settings.photo_yolo_model and settings.photo_ocr_models_dir
+    if settings.photo_optics_dir:
+        from app.intake.optics import load
+
+        load(settings.photo_optics_dir)
+        return
     detector, reader = _engines(
         settings.photo_yolo_model,
         settings.photo_yolo_prompts,
