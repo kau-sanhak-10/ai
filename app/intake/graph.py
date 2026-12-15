@@ -53,6 +53,7 @@ from app.intake.symptom_rules import (
     GAS_LEAK_REASON,
     heating_complaint,
     is_specific_symptom,
+    pipe_noise_target,
     reports_possible_gas_leak,
 )
 from app.intake.unclear_rules import (
@@ -66,6 +67,8 @@ from app.intake.unclear_rules import (
 from app.intake.work_category_rules import (
     INSPECTION_REPAIR_QUESTION,
     INSPECTION_SUGGESTION,
+    PIPE_NOISE_PHOTO_REQUEST,
+    PIPE_NOISE_WORK_QUESTION,
     REPAIR_QUESTION,
     REPAIR_SUGGESTION,
     VISIT_PURPOSE_QUESTION,
@@ -252,8 +255,8 @@ def build_workflow(
         else:
             category = normalize_work_category(raw.workCategory, messages)
         observations = raw.observations
-        if heating_complaint(latest.content):
-            # 모델이 생략하거나 다른 말로 요약해도 고객이 직접 쓴 난방 증상을 유지한다.
+        if heating_complaint(latest.content) or pipe_noise_target(latest.content):
+            # 명시적인 난방 불편·배관 소음은 모델이 생략해도 고객 원문을 유지한다.
             observations = [
                 item
                 for item in observations
@@ -897,11 +900,20 @@ def build_workflow(
                 elif followup == "ASK_VISIT_PURPOSE":
                     content = VISIT_PURPOSE_QUESTION
                 elif work_followups < 0:
-                    content = (
-                        REPAIR_QUESTION
-                        if state["request"].business.activeWorkCategories == ["REPAIR"]
-                        else WORK_CATEGORY_QUESTION
-                    )
+                    latest, _ = latest_customer_and_previous_reply(state["request"].messages)
+                    noise_target = pipe_noise_target(latest.content) if latest else None
+                    if noise_target:
+                        content = (
+                            f"{noise_target}에서 이상한 소리가 나는군요. "
+                            f"{PIPE_NOISE_WORK_QUESTION}\n"
+                            f"{PIPE_NOISE_PHOTO_REQUEST.format(target=noise_target)}"
+                        )
+                    else:
+                        content = (
+                            REPAIR_QUESTION
+                            if state["request"].business.activeWorkCategories == ["REPAIR"]
+                            else WORK_CATEGORY_QUESTION
+                        )
                 else:
                     content = WORK_CATEGORY_RETRY_QUESTIONS[
                         min(work_followups, len(WORK_CATEGORY_RETRY_QUESTIONS) - 1)

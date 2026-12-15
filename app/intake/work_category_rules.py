@@ -31,6 +31,10 @@ WORK_CATEGORY_QUESTION = (
     "어떤 작업을 원하시는지 알려주실 수 있을까요? (점검, 수리, 교체 등) "
     "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
 )
+PIPE_NOISE_WORK_QUESTION = "어떤 작업을 원하시나요? (점검, 수리 등)"
+PIPE_NOISE_PHOTO_REQUEST = (
+    "가능하시다면 보일러 본체(모델명 스티커)와 소리가 나는 {target} 부분 사진도 함께 보내주세요."
+)
 # 같은 문장을 반복하지 않도록 보완 횟수마다 다르게 묻는다. (보완 1번째, 2번째)
 WORK_CATEGORY_RETRY_QUESTIONS = (
     "어렵게 생각 안 하셔도 돼요. 고장 난 걸 고치고 싶으신지, "
@@ -52,6 +56,11 @@ INSPECTION_SUGGESTION_REASK = (
 )
 _WORK_QUESTIONS = (
     WORK_CATEGORY_QUESTION,
+    PIPE_NOISE_WORK_QUESTION,
+    *(
+        f"{PIPE_NOISE_WORK_QUESTION}\n{PIPE_NOISE_PHOTO_REQUEST.format(target=target)}"
+        for target in ("배관", "파이프")
+    ),
     REPAIR_QUESTION,
     *WORK_CATEGORY_RETRY_QUESTIONS,
     WORK_CATEGORY_REASK,

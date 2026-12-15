@@ -37,6 +37,13 @@ _OBSERVABLE = re.compile(
     r"(?:차가운|미지근한)물(?:이|만|도|가)?나|"
     r"(?:에러|오류)(?:코드)?(?:가|이|는)?(?:[a-z]?\d+|표시|떠|발생)"
 )
+# 배관·파이프 소음의 현재 진술만 보완한다. 부정·질문·인용·과거 보고는 포함하지 않는다.
+_PIPE_NOISE_REPORT = re.compile(
+    r"(?P<target>배관|파이프)(?:에서|에서는|쪽에서)?"
+    r"(?:이상한|시끄러운|큰)?(?:소리|소음)(?:가|이|는|도)?"
+    r"(?:좀|조금|계속|자꾸|가끔|크게|심하게)*"
+    r"(?:나(?:요|네요|는데요|고있어요|는것같아요|는거같아요)?|납니다|들려요|들립니다)"
+)
 # 고장 상태를 찾았어도 바로 뒤에서 부정하거나 모른다고 하면 확인 근거가 아니다.
 _UNASSERTED_STATE = re.compile(
     r"^(?:(?:이|가|은|는|도)?아[니닌님닙]|"
@@ -110,9 +117,16 @@ def heating_complaint(value: str) -> bool:
     )
 
 
+def pipe_noise_target(value: str) -> str | None:
+    """명시적으로 소음을 보고한 경우 고객이 쓴 대상 이름을 반환한다."""
+    compact = re.sub(r"\s+", "", value).rstrip(".!~。！")
+    match = _PIPE_NOISE_REPORT.fullmatch(compact)
+    return match["target"] if match else None
+
+
 def is_specific_symptom(value: str) -> bool:
     compact = re.sub(r"\s+", "", value).lower()
-    return any(
+    return pipe_noise_target(value) is not None or any(
         not _UNASSERTED_STATE.match(clause[match.end() :])
         for clause in re.split(r"[.!?。！？,，;；\n]+", compact)
         if clause
