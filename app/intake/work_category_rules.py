@@ -5,7 +5,7 @@ from typing import Literal
 
 from app.intake.contracts import CategoryDecision, Message
 from app.intake.intent_rules import has_work_uncertainty, requests_visit
-from app.intake.symptom_rules import is_specific_symptom
+from app.intake.symptom_rules import is_current_symptom_report
 
 INSPECTION_REPAIR_QUESTION = (
     "먼저 상태를 점검받고 필요하면 수리하는 방향을 원하시나요? "
@@ -83,7 +83,10 @@ _INSPECTION_REPAIR = re.compile(
     r"점검(?:받고|후|하고)(?:필요하면|필요시)수리"
 )
 _WORK_WORD = re.compile(r"점검|수리|누수|교체")
-_REJECTED_WORK = re.compile(r"원하지않|원치않|하지마|하지말|주지마|주지말|말고|아니라|필요없")
+_REJECTED_WORK = re.compile(
+    r"원하지않|원치않|하지마|하지말|주지마|주지말|말고|아니라|필요없|"
+    r"싶(?:지|진)않|싶(?:다는|은)(?:건|것|게|뜻|말|의미)(?:이|가|은|는|도)?아[니닌님닙]"
+)
 _AGREEMENT = re.compile(
     r"^(?:(?:네|예|응|넵)[,，]?)?"
     r"(?:그렇다|그렇습니다|그래요|그렇게해주세요|그렇게할게요|맞아요|맞습니다|좋아요)"
@@ -93,8 +96,9 @@ _AGREEMENT = re.compile(
 )
 # 채팅 줄임말 거절: 'ㄴㄴ'
 _SHORT_REFUSAL = re.compile(r"(?:ㄴㄴ+|노노)[.!~]*")
+_AFFIRMATIVE_WISH = r"(?:하고|받고)싶(?:어요|습니다|네요|다|은데요)"
 _WORK_REQUEST = re.compile(
-    r"원해|원합|원하|받고싶|하고싶(?:어요|습니다|네요|다)|"
+    rf"원해|원합|원하|{_AFFIRMATIVE_WISH}(?=$|[.!?~。！？,，;；])|"
     r"해주세요|해줘|부탁|요청|진행|와주(?:세요|실)|와줘"
 )
 _CONDITIONAL_REPAIR = re.compile(r"필요(?:하면|시)(?:에는)?수리")
@@ -360,10 +364,11 @@ def _has_target(pattern: re.Pattern[str], text: str) -> bool:
 
 
 _CURRENT_WORK_WISH = re.compile(
-    r"(?P<work>수리|점검)(?:를|을|만)?(?:하고|받고)싶(?:어요|습니다|네요|다)[.!~,，;；。！]*$"
+    rf"(?P<work>수리|점검)(?:를|을|만)?{_AFFIRMATIVE_WISH}[.!~,，;；。！]*$"
 )
 _NON_CURRENT_WISH = re.compile(
-    r"(?:으|다|라|하|되|돼|오|와|지|이)면|경우|가정|예문|라고|라는|했|하셨"
+    r"(?:으|다|라|하|되|돼|오|와|지|이|기|나|가|추|우)면|"
+    r"(?:을|올|갈|할|될|날|일|길|울|출)때|경우|가정|예문|라고|라는|했|하셨"
 )
 
 
@@ -374,9 +379,17 @@ def _current_work_wish(content: str) -> CategoryDecision | None:
         return None
     if set(_WORK_WORD.findall(_work_selection(text))) != {match["work"]}:
         return None
-    prefix = text[: match.start()]
+    prefix = text[: match.start()].rstrip(".!~,，;；。！")
+    if _NON_CURRENT_WISH.search(prefix):
+        return None
+    # 가장 가까운 절의 대상만 사용한다. 앞 절의 보일러 증상으로 다른 설비의 희망을 확정하지 않는다.
+    prefix = re.split(r"[.!~。！,，;；]+", prefix)[-1]
     # 단독 작업 희망 또는 현재 증상에 이어진 희망만 보완한다. 조건·과거·인용은 제외한다.
-    if _NON_CURRENT_WISH.search(prefix) or (prefix and not is_specific_symptom(prefix)):
+    if (
+        prefix
+        and not is_current_symptom_report(prefix)
+        and not re.fullmatch(r"보일러(?:를|는|만|도)?", prefix)
+    ):
         return None
     return CategoryDecision(
         value="REPAIR" if match["work"] == "수리" else "INSPECTION", status="CONFIRMED"

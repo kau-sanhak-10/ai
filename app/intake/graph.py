@@ -60,6 +60,7 @@ from app.intake.service_scope_rules import (
     UNSUPPORTED_SERVICE_REASON,
     UNSUPPORTED_SERVICE_REPLY,
     boiler_service_messages,
+    boiler_service_observations,
     has_other_equipment,
     is_unsupported_service,
 )
@@ -289,28 +290,9 @@ def build_workflow(
             category = CategoryDecision(value=None, status="UNCONFIRMED")
         else:
             category = normalize_work_category(raw.workCategory, messages)
-        observations = raw.observations
-        original_texts = {
-            m.messageId: m.content for m in state["request"].messages if m.sender == "CUSTOMER"
-        }
-        boiler_texts = {m.messageId: m.content for m in domain_messages if m.sender == "CUSTOMER"}
-        # 타 설비의 과거 설명도 재추출해 저장하지 않는다. 잘못된 근거 ID의 기존 검증은 유지한다.
-        observations = [
-            item
-            for item in observations
-            if item.source != "CUSTOMER"
-            or item.evidence.messageId not in original_texts
-            or (
-                item.evidence.messageId in boiler_texts
-                and (
-                    boiler_texts[item.evidence.messageId] == original_texts[item.evidence.messageId]
-                    or (
-                        item.observedText
-                        and item.observedText in boiler_texts[item.evidence.messageId]
-                    )
-                )
-            )
-        ]
+        observations = boiler_service_observations(
+            raw.observations, state["request"].messages, domain_messages
+        )
         if heating_complaint(latest.content) or pipe_noise_target(latest.content):
             # 명시적인 난방 불편·배관 소음은 모델이 생략해도 고객 원문을 유지한다.
             observations = [
@@ -439,6 +421,8 @@ def build_workflow(
     async def aextract_inputs(state: IntakeState) -> dict:
         known = message_update(state, Understanding())
         if skip_photo_analysis(known):
+            if known.get("unsupportedService") and not known["safety"].flag:
+                return await aextract_message(state)
             return known
         photos = pending_photos(state)
         if not photos:

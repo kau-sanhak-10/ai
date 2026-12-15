@@ -135,6 +135,23 @@ def is_specific_symptom(value: str) -> bool:
     )
 
 
+def is_current_symptom_report(value: str) -> bool:
+    """작업 희망 바로 앞의 절 전체가 현재의 증상 진술인지 보수적으로 확인한다."""
+    compact = re.sub(r"\s+", "", value).lower()
+    if pipe_noise_target(compact) is not None:
+        return True
+    # 일반 증상 검색과 달리 문장 전체를 검사해, 뒤에 붙은 다른 설비·조건·인용을 허용하지 않는다.
+    subject = r"(?:(?:보일러|조절기)(?:의|가|는|에서|쪽|이|은)?)?"
+    ending = (
+        r"(?:요|네요|어요|아요|습니다|니다|다|서|서요|고|고요|와요|와서|져요|져서|"
+        r"겨요|겨서|해요|해서|하네요|했어요|졌어요|겼어요|는데|는데요|은데요|아|어)?"
+    )
+    return is_specific_symptom(compact) and any(
+        re.fullmatch(subject + "(?:" + pattern.pattern + ")" + ending, compact)
+        for pattern in (_TARGET_STATE, _ROOM_TEMPERATURE, _DISPLAY_STATE, _OBSERVABLE)
+    )
+
+
 # 12/15: 대화에서 여러 증상을 말하면 하나로 합친다. 예) '난방이 안 돼요' + '온수가 안 나와요'
 # → '난방 및 온수 안 됨'. 고장 부위(주제)만 뽑고, 그 밖의 설명은 고객 문장 그대로 남긴다.
 _TOPIC_ORDER = ("난방", "온수", "전원")
