@@ -40,6 +40,13 @@ from app.intake.contracts import (
     Understanding,
     Usage,
 )
+from app.intake.cost_rules import (
+    COST_QUESTION_REASON,
+    COST_REPLY,
+    is_cost_question,
+    strip_cost_reply,
+    without_cost_questions,
+)
 from app.intake.intent_rules import intent_evidence_supports, normalize_customer_intent
 from app.intake.off_topic_rules import (
     OFF_TOPIC_REASON,
@@ -122,6 +129,8 @@ class IntakeState(TypedDict, total=False):
     intent: str
     intentEvidence: IntentEvidence | None
     offTopic: bool
+    costQuestion: bool
+    costOnly: bool
     analyzedPhotoIds: list[int]
     photoGuidance: list[PhotoGuidance]
     workCategory: CategoryDecision
@@ -239,7 +248,8 @@ def build_workflow(
             evidence=raw.intentEvidence,
             message_id=latest.messageId,
         )
-        messages = state["request"].messages
+        cost_question = is_cost_question(latest.content)
+        messages = without_cost_questions(state["request"].messages)
         followup = (
             inspection_suggestion_followup(messages)
             or inspection_repair_followup(messages)
@@ -275,6 +285,9 @@ def build_workflow(
             "stage": "EXTRACT",
             "observations": observations,
             "intent": intent,
+            "costQuestion": cost_question,
+            "costOnly": cost_question
+            and not any(m.messageId == latest.messageId for m in messages),
             "offTopic": is_off_topic(state["request"], raw),
             "intentEvidence": raw.intentEvidence
             if intent in {"ASK_OWNER", "CALLBACK"}
@@ -608,7 +621,17 @@ def build_workflow(
                     reason="고객이 직접 연결 또는 회신을 요청함",
                 ),
             }
-        if state.get("offTopic"):
+        if state.get("costOnly"):
+            return {
+                "stage": "DECIDE",
+                "nextAction": NextAction(
+                    action="ANSWER_SIDE_QUESTION",
+                    ruleReason="DONE",
+                    targetFieldKeys=[],
+                    reason=COST_QUESTION_REASON,
+                ),
+            }
+        if state.get("offTopic") and not state.get("costQuestion"):
             return {
                 "stage": "DECIDE",
                 "nextAction": NextAction(
@@ -858,7 +881,11 @@ def build_workflow(
 
     def needs_manual(state: IntakeState) -> str:
         # 해당 자료의 검색/해석은 부가질문에만 제공한다. 예약 필수 항목에 추가하지 않는다.
-        if state.get("nextAction") and state["nextAction"].action == "ANSWER_SIDE_QUESTION":
+        if (
+            state.get("nextAction")
+            and state["nextAction"].action == "ANSWER_SIDE_QUESTION"
+            and state["nextAction"].reason != COST_QUESTION_REASON
+        ):
             return "search_manual"
         return "generate_reply"
 
@@ -876,6 +903,48 @@ def build_workflow(
         valid = [hit for hit in hits if hit.manufacturer == manufacturer and hit.model == model]
         return {"stage": "DECIDE", "manualHits": valid}
 
+    def cost_continuation(state: IntakeState) -> str:
+        # 문의 상태는 입력 계약에 없으므로 직전 안내를 유지한다. 상태 변경은 Spring에 맡긴다.
+        for message in reversed(state["request"].messages):
+            if message.sender == "CUSTOMER":
+                continue
+            if message.sender == "OWNER":
+                return ""
+            previous = strip_cost_reply(message.content).rsplit("\n\n", 1)[-1].strip()
+            if not previous:
+                continue
+            if previous.endswith(_SCHEDULE_REPLIES):
+                return SCHEDULE_REPEAT_REPLY
+            if previous in {
+                OWNER_CHECK_REPLY,
+                WORK_ESCALATION_REPLY,
+                AUTO_BOOKING_OFF_REPLY,
+                UNCLEAR_ESCALATION_REPLY,
+                "지금은 증상을 확인하기 어려워 사장님 확인이 필요해요. "
+                "남겨주신 내용을 바탕으로 상담을 이어가 주세요.",
+            }:
+                return ""
+            if not previous.startswith("안녕하세요"):
+                return previous
+            break
+        if any(
+            key not in effective_fields(state)
+            for key in rules.required_fields(state["workCategory"].value)
+        ):
+            return "현재 어떤 불편이 있으신가요?"
+        if state["workCategory"].status != "CONFIRMED":
+            return (
+                REPAIR_QUESTION
+                if state["request"].business.activeWorkCategories == ["REPAIR"]
+                else WORK_CATEGORY_QUESTION
+            )
+        return ""
+
+    def with_cost_reply(state: IntakeState, content: str) -> str:
+        if not state.get("costQuestion") or state["nextAction"].ruleReason == "SAFETY":
+            return content
+        return f"{COST_REPLY}\n\n{content}" if content else COST_REPLY
+
     def generate_reply(state: IntakeState) -> dict:
         action = state["nextAction"]
         assert action is not None
@@ -888,7 +957,9 @@ def build_workflow(
             "error_code": "오류코드",
             "symptom": "난방, 온수, 전원 중 어떤 부분이 작동하지 않는지",
         }
-        if action.action == "ASK_MORE_INFO" and action.reason == OFF_TOPIC_REASON:
+        if action.reason == COST_QUESTION_REASON:
+            content = cost_continuation(state)
+        elif action.action == "ASK_MORE_INFO" and action.reason == OFF_TOPIC_REASON:
             _, previous = latest_customer_and_previous_reply(state["request"].messages)
             content = f"{OFF_TOPIC_REPLY}\n\n{redirect_question(previous)}"
         elif action.reason == PHOTO_ONLY_REASON:
@@ -1011,7 +1082,7 @@ def build_workflow(
                 ]
                 return {
                     "stage": "SUMMARY",
-                    "reply": Reply(content=content),
+                    "reply": Reply(content=with_cost_reply(state, content)),
                     "interpretations": interpretations,
                 }
             content = "확인 가능한 제품별 매뉴얼 근거가 없어 단정하여 안내하기 어렵습니다."
@@ -1066,7 +1137,11 @@ def build_workflow(
                     f"사진에서 읽은 정보가 맞는지 확인해 주세요.\n{summary}\n"
                     f"다르면 접수에서 수정할 수 있어요.\n\n{content}"
                 )
-        return {"stage": "SUMMARY", "reply": Reply(content=content), "interpretations": []}
+        return {
+            "stage": "SUMMARY",
+            "reply": Reply(content=with_cost_reply(state, content)),
+            "interpretations": [],
+        }
 
     def validate_result(state: IntakeState) -> dict:
         req = state["request"]

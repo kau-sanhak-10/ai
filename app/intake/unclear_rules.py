@@ -11,6 +11,7 @@
 import re
 
 from app.intake.contracts import Message
+from app.intake.cost_rules import strip_cost_reply
 from app.intake.work_category_rules import (
     INSPECTION_SUGGESTION_REASK,
     WORK_CATEGORY_REASK,
@@ -64,7 +65,7 @@ def follows_unclear_reask(previous: Message | None) -> bool:
     return (
         previous is not None
         and previous.sender == "AI"
-        and previous.content.startswith(UNCLEAR_REPLY_PREFIX)
+        and strip_cost_reply(previous.content).startswith(UNCLEAR_REPLY_PREFIX)
     )
 
 
