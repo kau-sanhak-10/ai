@@ -41,7 +41,7 @@ from app.intake.contracts import (
     Usage,
 )
 from app.intake.intent_rules import intent_evidence_supports, normalize_customer_intent
-from app.intake.manual_guide import Guide, error_code_guide, symptom_guide
+from app.intake.manual_guide import Guide, error_code_guide, symptom_guide, without_sent
 from app.intake.providers import AsyncExtractionProvider, ExtractionProvider
 from app.intake.rules import IntakeRules
 from app.intake.symptom_rules import (
@@ -167,25 +167,37 @@ def effective_fields(state: IntakeState) -> dict[str, str]:
 def manual_guide_for(state: IntakeState) -> Guide | None:
     """확인된 모델·오류코드(없으면 증상)로 설명서 안내를 찾는다.
 
-    이미 보낸 안내는 다시 붙이지 않는다.
+    - 안전 문제가 남아 있으면(가스 냄새·연기 등, safety.flag) 고객 조치 안내를 붙이지 않는다.
+    - 업체가 하지 않는 작업이면 붙이지 않는다.
+    - 오류코드가 확인됐는데 표에 없으면 증상 안내로 대신하지 않는다.
+    - 이미 보낸 안내는 다시 붙이지 않고, 새로 해당하는 항목만 붙인다.
     """
     req = state["request"]
     action = state.get("nextAction")
     if req.handlerMode != "AI" or action is None or action.action == "UNSERVICEABLE":
         return None
-    if GAS_LEAK_REASON in state["safety"].reasons:
+    safety = state["safety"]
+    if safety.flag or GAS_LEAK_REASON in safety.reasons:
+        return None
+    category = state.get("workCategory")
+    if (
+        category is not None
+        and category.status == "CONFIRMED"
+        and category.value is not None
+        and category.value not in req.business.activeWorkCategories
+    ):
         return None
     fields = effective_fields(state)
     manufacturer, model = fields.get("manufacturer"), fields.get("model")
-    guide = error_code_guide(manufacturer, model, fields.get("error_code")) or symptom_guide(
-        manufacturer, model, fields.get("symptom")
+    code = fields.get("error_code")
+    guide = (
+        error_code_guide(manufacturer, model, code)
+        if code
+        else symptom_guide(manufacturer, model, fields.get("symptom"))
     )
     if guide is None:
         return None
-    first_line = guide.text.split("\n", 1)[0]
-    if any(m.sender == "AI" and first_line in m.content for m in req.messages):
-        return None
-    return guide
+    return without_sent(guide, [m.content for m in req.messages if m.sender == "AI"])
 
 
 def guide_interpretation(guide: Guide) -> Interpretation:

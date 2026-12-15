@@ -14,7 +14,7 @@ from __future__ import annotations
 import csv
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -137,6 +137,34 @@ class Guide:
     model: str
     text: str
     references: tuple[GuideReference, ...] = field(default_factory=tuple)
+    # 이미 보낸 안내를 가려낼 때 쓰는 단위. 오류코드는 안내 하나, 증상은 항목별 묶음이다.
+    sections: tuple[tuple[str, ...], ...] = ()
+    # 오류코드 안내의 첫 줄에 보인 코드(E003·03처럼 표기만 다른 코드도 같은 안내로 본다)
+    code: str = ""
+
+
+def _sent(lines: tuple[str, ...], code: str, sent: list[str]) -> bool:
+    """이 묶음을 이미 보냈는지. 코드 표기(E003·03)만 다른 안내도 보낸 것으로 본다."""
+    head, *body = lines
+    pattern = re.escape(head)
+    if code:
+        pattern = pattern.replace(re.escape(code), r"\S+", 1)
+    found = re.compile(pattern)
+    return any(found.search(text) and all(b in text for b in body) for text in sent)
+
+
+def without_sent(guide: Guide, sent: list[str]) -> Guide | None:
+    """앞서 보낸 덕구 답변에 이미 있는 묶음은 빼고, 새로 해당하는 묶음만 남긴다."""
+    if not guide.sections:
+        return guide
+    fresh = [lines for lines in guide.sections if not _sent(lines, guide.code, sent)]
+    if not fresh:
+        return None
+    if len(fresh) == len(guide.sections):
+        return guide
+    lines = [line for section in fresh for line in section]
+    has_steps = not guide.code or any(line.startswith("- ") for line in lines)
+    return replace(guide, text=_finish(lines, has_steps), sections=tuple(fresh))
 
 
 def _read(name: str) -> list[dict[str, str]]:
@@ -236,7 +264,12 @@ def error_code_guide(manufacturer: str | None, model: str | None, code: str | No
         lines.append("먼저 이렇게 해 보세요.")
         lines.extend(f"- {s}" for s in steps)
     return Guide(
-        no=no, model=rows[0]["model"], text=_finish(lines, bool(steps)), references=_refs(rows)
+        no=no,
+        model=rows[0]["model"],
+        text=_finish(lines, bool(steps)),
+        references=_refs(rows),
+        sections=(tuple(lines),),
+        code=shown_code,
     )
 
 
@@ -248,7 +281,12 @@ _SYMPTOM_TOPICS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
         re.compile(r"난방|방이|뜨겁지"),
     ),
     ("온수", re.compile(r"온수|뜨거운\s*물|더운\s*물|찬\s*물|샤워"), re.compile(r"온수")),
-    ("전원", re.compile(r"전원|안\s*켜|켜지지|꺼져|불이\s*안"), re.compile(r"전원")),
+    # '전원이 들어와 있는데도 방이 따뜻하지 않아요'는 난방 항목이다. 전원이 안 들어오는 행만 쓴다.
+    (
+        "전원",
+        re.compile(r"전원|안\s*켜|켜지지|꺼져|불이\s*안"),
+        re.compile(r"전원이?\s*(?:안\s*들어|들어오지\s*않)"),
+    ),
     ("소음", re.compile(r"소음|소리|시끄"), re.compile(r"소음|소리")),
     (
         "가동",
@@ -275,6 +313,7 @@ def symptom_guide(manufacturer: str | None, model: str | None, symptom: str | No
         return None
     rows = _symptom_rows().get(no, [])
     lines: list[str] = []
+    sections: list[tuple[str, ...]] = []
     used: list[dict[str, str]] = []
     for _name, table in topics:
         matched = [
@@ -291,8 +330,19 @@ def symptom_guide(manufacturer: str | None, model: str | None, symptom: str | No
             if item and item not in items:
                 items.append(item)
         if items:
-            lines.append(f"설명서의 '{matched[0]['symptom'].strip()}' 항목에서 먼저 확인해 보세요.")
-            lines.extend(f"- {i}" for i in items)
+            section = (
+                f"설명서의 '{matched[0]['symptom'].strip()}' 항목에서 먼저 확인해 보세요.",
+                *(f"- {i}" for i in items),
+            )
+            if section not in sections:
+                sections.append(section)
+                lines.extend(section)
     if not lines:
         return None
-    return Guide(no=no, model=used[0]["model"], text=_finish(lines, True), references=_refs(used))
+    return Guide(
+        no=no,
+        model=used[0]["model"],
+        text=_finish(lines, True),
+        references=_refs(used),
+        sections=tuple(sections),
+    )

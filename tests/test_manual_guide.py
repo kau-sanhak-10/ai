@@ -13,6 +13,7 @@ from app.intake.manual_guide import (
     model_key,
     normalize_code,
     symptom_guide,
+    without_sent,
 )
 from tests.test_intake_graph import FakeProvider, payload, run
 
@@ -215,3 +216,78 @@ def test_exhaust_smell_is_kept_but_gas_smell_is_left_to_safety_reply():
     assert exhaust is not None
     assert "'배기가스 냄새가 나요'" in exhaust.text
     assert symptom_guide("KD_NAVIEN", "NCB353", "가스 냄새가 나요") is None
+
+
+def navien_e003(**extra):
+    return payload(
+        fields=[
+            field("symptom", "난방이 안 돼요"),
+            field("manufacturer", "KD_NAVIEN"),
+            field("model", "NCB353-22K"),
+            field("error_code", "E003"),
+        ],
+        **extra,
+    )
+
+
+def test_no_guide_while_safety_issue_remains():
+    # 가스 안내 뒤 고객이 가스 말을 안 해도 safetyFlag는 남는다. 재가동 안내를 붙이지 않는다.
+    req = navien_e003().model_copy(update={"safetyFlag": True})
+    result = run(req, FakeProvider())
+    assert "설명서" not in result.reply.content
+    assert result.interpretations == []
+
+
+def test_no_guide_for_work_the_business_does_not_offer():
+    req = navien_e003(business={"activeWorkCategories": ["INSPECTION"], "autoBookingEnabled": True})
+    result = run(req, FakeProvider(work_category="REPAIR"))
+    assert "설명서" not in result.reply.content
+    assert result.interpretations == []
+
+
+def test_unknown_code_does_not_fall_back_to_symptom_guide():
+    req = payload(
+        fields=[
+            field("symptom", "난방이 안 돼요"),
+            field("manufacturer", "KD_NAVIEN"),
+            field("model", "NCB353-22K"),
+            field("error_code", "E999"),
+        ]
+    )
+    result = run(req, FakeProvider())
+    assert "설명서" not in result.reply.content
+    assert result.interpretations == []
+
+
+def test_same_code_written_differently_is_not_repeated():
+    sent = error_code_guide("KD_NAVIEN", "NCB353-22K", "E003")
+    again = error_code_guide("KD_NAVIEN", "NCB353-22K", "03")
+    assert sent is not None and again is not None
+    assert sent.text != again.text
+    assert without_sent(again, [f"{sent.text}\n\n다음 질문"]) is None
+
+
+def test_new_symptom_item_is_added_after_an_earlier_guide():
+    heating = symptom_guide("KD_NAVIEN", "NCB353", "난방이 안 돼요")
+    both = symptom_guide("KD_NAVIEN", "NCB353", "난방이 안 되고 소음이 나요")
+    assert heating is not None and both is not None
+    first = heating.text.split("\n", 1)[0]
+    # 첫 줄이 같아도 새로 해당하는 소음 항목은 버리지 않는다
+    assert both.text.startswith(first)
+    rest = without_sent(both, [heating.text])
+    assert rest is not None
+    assert first not in rest.text
+    assert "소음" in rest.text
+    assert rest.text.endswith(ASK_OWNER)
+    assert without_sent(both, [heating.text, rest.text]) is None
+
+
+@pytest.mark.parametrize("model", ["거꾸로 In-20HS", "트윈알파-16H"])
+def test_power_failure_does_not_pull_in_powered_heating_rows(model):
+    guide = symptom_guide("KITURAMI", model, "전원이 안 켜져요")
+    assert guide is not None
+    assert "순환펌프" not in guide.text
+    assert "전원이 들어와 있는데도" not in guide.text
+    heating = symptom_guide("KITURAMI", model, "난방이 안 돼요")
+    assert heating is not None
+    assert "순환펌프" in heating.text
