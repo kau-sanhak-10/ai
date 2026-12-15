@@ -57,6 +57,15 @@ CONFIRMED는 고객이 원하는 작업 종류가 확인되었다는 뜻입니�
 관련 내용과 다른 이야기가 섞였거나, 인사·감사·이해하지 못해 되묻는 답이면 무관하지 않습니다.
 안전 신고·사장님 연결·전화 회신 요청도 접수 관련 내용입니다.
 관련 있는 답변이나 판단이 불확실한 경우 offTopicEvidence는 null입니다.
+업무 대상은 보일러와 그 난방·온수·조절기·부품·배관으로 제한합니다.
+에어컨·냉장고·세탁기 등 다른 설비의 수리·설치·점검만 요청하거나 가능 여부를 물으면
+unsupportedServiceEvidence에 최신 messageId와 발화 전체 원문을 반환하세요.
+"보일러 말고 에어컨 수리도 되나요?"는 보일러 업무가 아닙니다.
+이 경우 values는 비우고 workCategory는 UNCONFIRMED로 두세요.
+수리라는 단어만으로 REPAIR를 확정하지 마세요.
+보일러 요청과 다른 설비 요청이 섞이면 unsupportedServiceEvidence는 null로 두고,
+values와 workCategory에는 보일러에 해당하는 내용만 사용하세요.
+보일러 부품·조절기·배관 문의, 단순한 부정·인용·과거 설명을 타 설비 작업 요청으로 추정하지 마세요.
 과거 고객 발화나 AI 질문을 최신 발화의 무관 판정 근거로 사용하지 마세요.
 ASK_OWNER/CALLBACK이면 최신 고객 메시지의 실제 요청 문구를 intentEvidence에 반환하세요.
 intentEvidence.messageId는 해당 최신 메시지 ID, observedText는 원문 그대로의 요청 문구입니다.
@@ -116,6 +125,9 @@ class ModelOutput(BaseModel):
     intentEvidence: IntentEvidence | None = None
     offTopicEvidence: IntentEvidence | None = Field(
         default=None, description="최신 고객 발화 전체가 보일러 접수와 무관할 때만 전체 원문과 ID"
+    )
+    unsupportedServiceEvidence: IntentEvidence | None = Field(
+        default=None, description="최신 발화가 보일러 외 설비 업무만 요청할 때 전체 원문과 ID"
     )
     workCategory: CategoryDecision = Field(
         default_factory=lambda: CategoryDecision(value=None, status="UNCONFIRMED")
@@ -220,6 +232,7 @@ class StructuredExtractionProvider:
             intent=intent,
             intentEvidence=output.intentEvidence,
             offTopicEvidence=output.offTopicEvidence,
+            unsupportedServiceEvidence=output.unsupportedServiceEvidence,
             workCategory=output.workCategory,
             safety=output.safety,
         )

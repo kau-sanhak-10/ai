@@ -39,7 +39,8 @@ _UNCERTAINTY_TOPIC = re.compile(
 )
 _REVIEW_PERSON = re.compile(r"사장님|담당자|기사님|전문가")
 _REVIEW_ACTION = re.compile(r"확인|판단|봐주|봐줘|보아주|살펴|점검")
-_VISIT_ACTION = re.compile(r"방문|와서|와주|와줘|오셔서")
+# '온수가 안 나와서', '전원이 안 들어와서'의 연결 어미는 방문 의사가 아니다.
+_VISIT_ACTION = re.compile(r"방문|(?<!나)(?<!들어)와서|와주|와줘|오셔서")
 _VISIT_CANCELLATION = re.compile(r"취소|오지마|오지말|오시지마|오시지말")
 
 

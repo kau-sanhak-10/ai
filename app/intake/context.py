@@ -5,7 +5,7 @@ import re
 
 from app.intake.contracts import AnalyzeRequest, Message
 
-PROMPT_VERSION = "intake-ai05-v6"
+PROMPT_VERSION = "intake-ai05-v7"
 
 
 def make_text_input(messages: list[Message], request: AnalyzeRequest | None = None) -> str:

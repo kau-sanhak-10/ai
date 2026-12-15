@@ -273,6 +273,7 @@ class Understanding(ContractModel):
     intentEvidence: IntentEvidence | None = None
     # 모델 추출과 Graph 사이에서만 사용하는 속성. AnalyzeResult에는 포함하지 않는다.
     offTopicEvidence: IntentEvidence | None = None
+    unsupportedServiceEvidence: IntentEvidence | None = None
     photoGuidance: PhotoGuidance | None = None
     workCategory: CategoryDecision = Field(
         default_factory=lambda: CategoryDecision(value=None, status="UNCONFIRMED")

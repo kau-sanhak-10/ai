@@ -315,7 +315,7 @@ def test_dev_work_choice_delegation_handoffs_without_repeating_category(automati
     assert result.facts == []
     assert result.inputVersion == 3
     assert result.ruleVersion == "rules-ai05-v5"
-    assert result.promptVersion == "intake-ai05-v6"
+    assert result.promptVersion == "intake-ai05-v7"
     assert request.model_dump() == before
 
 

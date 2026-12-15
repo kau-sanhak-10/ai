@@ -56,6 +56,13 @@ from app.intake.off_topic_rules import (
 )
 from app.intake.providers import AsyncExtractionProvider, ExtractionProvider
 from app.intake.rules import IntakeRules
+from app.intake.service_scope_rules import (
+    UNSUPPORTED_SERVICE_REASON,
+    UNSUPPORTED_SERVICE_REPLY,
+    boiler_service_messages,
+    has_other_equipment,
+    is_unsupported_service,
+)
 from app.intake.symptom_rules import (
     GAS_LEAK_REASON,
     asked_symptom_change,
@@ -137,6 +144,8 @@ class IntakeState(TypedDict, total=False):
     offTopic: bool
     costQuestion: bool
     costOnly: bool
+    unsupportedService: bool
+    mixedService: bool
     analyzedPhotoIds: list[int]
     photoGuidance: list[PhotoGuidance]
     workCategory: CategoryDecision
@@ -255,13 +264,23 @@ def build_workflow(
             message_id=latest.messageId,
         )
         cost_question = is_cost_question(latest.content)
-        messages = without_cost_questions(state["request"].messages)
-        followup = (
-            inspection_suggestion_followup(messages)
-            or inspection_repair_followup(messages)
-            or visit_purpose_followup(messages, raw.workCategory)
+        unsupported = is_unsupported_service(state["request"], raw)
+        domain_messages = boiler_service_messages(
+            state["request"].messages, latest.messageId if unsupported else None
         )
-        if followup == "INSPECTION_ACCEPTED":
+        messages = without_cost_questions(domain_messages)
+        followup = (
+            None
+            if unsupported
+            else (
+                inspection_suggestion_followup(messages)
+                or inspection_repair_followup(messages)
+                or visit_purpose_followup(messages, raw.workCategory)
+            )
+        )
+        if unsupported:
+            category = CategoryDecision(value=None, status="UNCONFIRMED")
+        elif followup == "INSPECTION_ACCEPTED":
             # 점검 제안에 고객이 동의함: 모델이 대화를 다시 읽어 놓쳐도 점검으로 유지한다.
             category = CategoryDecision(value="INSPECTION", status="CONFIRMED")
         elif followup == "REPAIR_ACCEPTED":
@@ -271,6 +290,27 @@ def build_workflow(
         else:
             category = normalize_work_category(raw.workCategory, messages)
         observations = raw.observations
+        original_texts = {
+            m.messageId: m.content for m in state["request"].messages if m.sender == "CUSTOMER"
+        }
+        boiler_texts = {m.messageId: m.content for m in domain_messages if m.sender == "CUSTOMER"}
+        # 타 설비의 과거 설명도 재추출해 저장하지 않는다. 잘못된 근거 ID의 기존 검증은 유지한다.
+        observations = [
+            item
+            for item in observations
+            if item.source != "CUSTOMER"
+            or item.evidence.messageId not in original_texts
+            or (
+                item.evidence.messageId in boiler_texts
+                and (
+                    boiler_texts[item.evidence.messageId] == original_texts[item.evidence.messageId]
+                    or (
+                        item.observedText
+                        and item.observedText in boiler_texts[item.evidence.messageId]
+                    )
+                )
+            )
+        ]
         if heating_complaint(latest.content) or pipe_noise_target(latest.content):
             # 명시적인 난방 불편·배관 소음은 모델이 생략해도 고객 원문을 유지한다.
             observations = [
@@ -291,6 +331,8 @@ def build_workflow(
             "stage": "EXTRACT",
             "observations": observations,
             "intent": intent,
+            "unsupportedService": unsupported,
+            "mixedService": not unsupported and has_other_equipment(latest.content),
             "costQuestion": cost_question,
             "costOnly": cost_question
             and not any(m.messageId == latest.messageId for m in messages),
@@ -341,9 +383,10 @@ def build_workflow(
         processed = set(state["request"].processedPhotoIds)
         return [photo for photo in state["request"].photos if photo.photoId not in processed]
 
-    def needs_immediate_owner(state: IntakeState) -> bool:
+    def skip_photo_analysis(state: IntakeState) -> bool:
         return (
             state["safety"].flag
+            or state.get("unsupportedService", False)
             or state["intent"] in {"ASK_OWNER", "CALLBACK"}
             or state.get("workCategoryFollowup") == "OWNER_CHECK"
         )
@@ -351,7 +394,7 @@ def build_workflow(
     def needs_image(state: IntakeState) -> str:
         return (
             "analyze_image"
-            if not needs_immediate_owner(state) and pending_photos(state)
+            if not skip_photo_analysis(state) and pending_photos(state)
             else "merge_facts"
         )
 
@@ -395,7 +438,7 @@ def build_workflow(
 
     async def aextract_inputs(state: IntakeState) -> dict:
         known = message_update(state, Understanding())
-        if needs_immediate_owner(known):
+        if skip_photo_analysis(known):
             return known
         photos = pending_photos(state)
         if not photos:
@@ -404,7 +447,7 @@ def build_workflow(
         photo_task = asyncio.create_task(aanalyze_photos(photos))
         try:
             message = await aextract_message(state)
-            if needs_immediate_owner(message):
+            if skip_photo_analysis(message):
                 return message
             outputs = await photo_task
         finally:
@@ -414,6 +457,8 @@ def build_workflow(
         return {**message, **image, "observations": message["observations"] + image["observations"]}
 
     def merge_facts(state: IntakeState) -> dict:
+        if state.get("unsupportedService"):
+            return {"stage": "EXTRACT", "facts": [], "conflicts": []}
         originals = {field.fieldKey: field for field in state["request"].fields}
         groups: dict[str, list[RawObservation]] = {}
         for item in state.get("observations", []):
@@ -674,6 +719,16 @@ def build_workflow(
                     ruleReason="DONE",
                     targetFieldKeys=[],
                     reason="고객이 직접 연결 또는 회신을 요청함",
+                ),
+            }
+        if state.get("unsupportedService"):
+            return {
+                "stage": "DECIDE",
+                "nextAction": NextAction(
+                    action="ANSWER_SIDE_QUESTION",
+                    ruleReason="DONE",
+                    targetFieldKeys=[],
+                    reason=UNSUPPORTED_SERVICE_REASON,
                 ),
             }
         if state.get("costOnly"):
@@ -939,7 +994,7 @@ def build_workflow(
         if (
             state.get("nextAction")
             and state["nextAction"].action == "ANSWER_SIDE_QUESTION"
-            and state["nextAction"].reason != COST_QUESTION_REASON
+            and state["nextAction"].reason not in {COST_QUESTION_REASON, UNSUPPORTED_SERVICE_REASON}
         ):
             return "search_manual"
         return "generate_reply"
@@ -968,6 +1023,8 @@ def build_workflow(
             previous = strip_cost_reply(message.content).rsplit("\n\n", 1)[-1].strip()
             if not previous:
                 continue
+            if previous == UNSUPPORTED_SERVICE_REPLY:
+                break
             if previous.endswith(_SCHEDULE_REPLIES):
                 return SCHEDULE_REPEAT_REPLY
             if previous in {
@@ -995,8 +1052,12 @@ def build_workflow(
             )
         return ""
 
-    def with_cost_reply(state: IntakeState, content: str) -> str:
-        if not state.get("costQuestion") or state["nextAction"].ruleReason == "SAFETY":
+    def with_context_reply(state: IntakeState, content: str) -> str:
+        if state["nextAction"].ruleReason == "SAFETY" or state.get("unsupportedService"):
+            return content
+        if state.get("mixedService"):
+            content = f"{UNSUPPORTED_SERVICE_REPLY}\n\n{content}"
+        if not state.get("costQuestion"):
             return content
         return f"{COST_REPLY}\n\n{content}" if content else COST_REPLY
 
@@ -1012,7 +1073,9 @@ def build_workflow(
             "error_code": "오류코드",
             "symptom": "난방, 온수, 전원 중 어떤 부분이 작동하지 않는지",
         }
-        if action.reason == COST_QUESTION_REASON:
+        if action.reason == UNSUPPORTED_SERVICE_REASON:
+            content = UNSUPPORTED_SERVICE_REPLY
+        elif action.reason == COST_QUESTION_REASON:
             content = cost_continuation(state)
         elif action.action == "ASK_MORE_INFO" and action.reason == OFF_TOPIC_REASON:
             _, previous = latest_customer_and_previous_reply(state["request"].messages)
@@ -1151,7 +1214,7 @@ def build_workflow(
                 ]
                 return {
                     "stage": "SUMMARY",
-                    "reply": Reply(content=with_cost_reply(state, content)),
+                    "reply": Reply(content=with_context_reply(state, content)),
                     "interpretations": interpretations,
                 }
             content = "확인 가능한 제품별 매뉴얼 근거가 없어 단정하여 안내하기 어렵습니다."
@@ -1208,7 +1271,7 @@ def build_workflow(
                 )
         return {
             "stage": "SUMMARY",
-            "reply": Reply(content=with_cost_reply(state, content)),
+            "reply": Reply(content=with_context_reply(state, content)),
             "interpretations": [],
         }
 

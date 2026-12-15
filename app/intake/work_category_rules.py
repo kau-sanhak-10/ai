@@ -5,6 +5,7 @@ from typing import Literal
 
 from app.intake.contracts import CategoryDecision, Message
 from app.intake.intent_rules import has_work_uncertainty, requests_visit
+from app.intake.symptom_rules import is_specific_symptom
 
 INSPECTION_REPAIR_QUESTION = (
     "먼저 상태를 점검받고 필요하면 수리하는 방향을 원하시나요? "
@@ -93,7 +94,8 @@ _AGREEMENT = re.compile(
 # 채팅 줄임말 거절: 'ㄴㄴ'
 _SHORT_REFUSAL = re.compile(r"(?:ㄴㄴ+|노노)[.!~]*")
 _WORK_REQUEST = re.compile(
-    r"원해|원합|원하|받고싶|해주세요|해줘|부탁|요청|진행|와주(?:세요|실)|와줘"
+    r"원해|원합|원하|받고싶|하고싶(?:어요|습니다|네요|다)|"
+    r"해주세요|해줘|부탁|요청|진행|와주(?:세요|실)|와줘"
 )
 _CONDITIONAL_REPAIR = re.compile(r"필요(?:하면|시)(?:에는)?수리")
 
@@ -357,6 +359,30 @@ def _has_target(pattern: re.Pattern[str], text: str) -> bool:
     return any(not _DENIED.match(text[match.end() :]) for match in pattern.finditer(text))
 
 
+_CURRENT_WORK_WISH = re.compile(
+    r"(?P<work>수리|점검)(?:를|을|만)?(?:하고|받고)싶(?:어요|습니다|네요|다)[.!~,，;；。！]*$"
+)
+_NON_CURRENT_WISH = re.compile(
+    r"(?:으|다|라|하|되|돼|오|와|지|이)면|경우|가정|예문|라고|라는|했|하셨"
+)
+
+
+def _current_work_wish(content: str) -> CategoryDecision | None:
+    text = re.sub(r"\s+", "", content)
+    match = _CURRENT_WORK_WISH.search(text)
+    if match is None or not _is_single_work_request(text):
+        return None
+    if set(_WORK_WORD.findall(_work_selection(text))) != {match["work"]}:
+        return None
+    prefix = text[: match.start()]
+    # 단독 작업 희망 또는 현재 증상에 이어진 희망만 보완한다. 조건·과거·인용은 제외한다.
+    if _NON_CURRENT_WISH.search(prefix) or (prefix and not is_specific_symptom(prefix)):
+        return None
+    return CategoryDecision(
+        value="REPAIR" if match["work"] == "수리" else "INSPECTION", status="CONFIRMED"
+    )
+
+
 def normalize_work_category(
     category: CategoryDecision, messages: list[Message]
 ) -> CategoryDecision:
@@ -364,7 +390,11 @@ def normalize_work_category(
 
     최신 고객의 명시적 교체 대상부터 본다. 단순 후속 답변이면 앞선 고객의 대상 근거를
     재사용하며 AI/OWNER 문구는 근거로 쓰지 않는다. 유한한 규칙 밖의 대상은 다시 확인한다.
+    모델이 놓친 명확한 현재의 점검·수리 희망은 고객 원문으로 보완한다.
     """
+    latest = next((message for message in reversed(messages) if message.sender == "CUSTOMER"), None)
+    if latest is not None and (wish := _current_work_wish(latest.content)):
+        category = wish
     if category.value in {"INSPECTION", "REPAIR", "LEAK"} and category.status == "CONFIRMED":
         # 증상을 설명한 것만으로 점검·수리를 선택한 것은 아니다. AI가 나열한 선택지도 제외.
         evidence = {

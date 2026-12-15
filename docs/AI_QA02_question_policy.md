@@ -1,5 +1,72 @@
 # AI-QA-02 질문 횟수 점검
 
+## 보일러 업무 범위 안내 (2026-12-16)
+
+C-07·C-09에 따라 작업 종류(수리·점검 등)와 작업 대상 설비를 구분한다.
+`보일러 말고 에어컨 수리도 되나요?`처럼 타 설비 업무만 요청하면 다음과 같이 안내한다.
+
+> 이 업체는 보일러 관련 점검·수리·교체만 접수할 수 있어요. 다른 설비의 수리나 설치는 지원하지 않아요.
+
+- `ANSWER_SIDE_QUESTION`, `targetFieldKeys=[]`로 응답한다. 타 설비 요청만으로 보일러
+  증상 질문을 반복하거나 예약으로 연결하지 않고, 기존 문의 상태와 보완 횟수를 유지한다.
+- 명확한 에어컨·냉장고·세탁기 등은 규칙으로 구분한다. 그 밖의 대상은 기존 Bedrock
+  추출 호출의 내부 `unsupportedServiceEvidence`로 판단하며 최신 메시지 ID·전체 원문을 검증한다.
+  부분 인용·과거 ID·없는 인용은 판단 근거로 사용하지 않는다.
+- 타 설비 요청에서는 작업 유형을 미확인으로 두고 사실·충돌 제안을 비운다. 사진 분석도
+  생략한다. 이후 턴에도 해당 요청의 수리 단어나 추출값을 보일러 접수정보로 재사용하지 않는다.
+- 보일러 부품·조절기·배관·난방·온수 문의는 보호한다. 복합 문의는 모델에 보일러 정보만
+  추출하도록 지시하고, 명확히 분리되는 타 설비 절은 작업 판단과 사실 근거에서 제외한다.
+  타 설비는 지원하지 않는다는 안내를 덧붙이고 보일러 접수는 계속한다.
+- 안전 신고·명시적인 직접 상담·회신 요청은 기존 우선순위를 유지한다. 업체의 작업별
+  자동 예약 허용·사진/OWNER 근거 보호·외부 호출 실패 정책도 유지한다.
+
+외부 AnalyzeRequest·AnalyzeResult 형식은 변경하지 않았다. 내부 ModelOutput·Understanding에만
+범위 근거를 추가했고 프롬프트 버전은 `intake-ai05-v7`이다. 모델 호출을 추가하지 않는다.
+실제 업체의 접수 범위 자체를 LLM이 변경하거나 타 설비 업무를 제공한다고 약속하지 않는다.
+
+변경 파일: `app/intake/service_scope_rules.py`(범위·근거·이력 구분),
+`app/intake/providers.py`·`contracts.py`·`context.py`(내부 추출 계약과 프롬프트),
+`app/intake/graph.py`(범위 우선 처리·사실 보호·응답), `tests/test_service_scope.py`(회귀 검증).
+기존 프롬프트 버전을 검증하던 테스트 2곳도 v7로 갱신했다.
+
+검증: 업무 범위·무관 답변·증상/작업 선택·비용·Bedrock 어댑터 관련 **216개 통과**,
+앞선 증상/작업 희망 수정을 포함한 전체 테스트 **1,280개 통과**.
+Ruff 린트·포맷 검사 **114개 파일**, `git diff --check`도 통과했다.
+Windows 임시 폴더 접근이 허용된 환경에서 실행했으며, 실제 Bedrock 분류 정확도와
+Spring·개발서버 연결은 검증하지 않았다.
+
+```powershell
+$trackedTests = @(git ls-files 'tests/test_*.py' | Sort-Object -Unique)
+& .\.venv\Scripts\python.exe -X utf8 -m pytest -q @trackedTests tests/test_symptom_work_request.py tests/test_service_scope.py -p no:cacheprovider --tb=short
+```
+
+## 증상과 명시적인 작업 희망을 함께 말한 경우 (2026-12-16)
+
+C-07·C-09에 따라 `온수가 안나와서 수리하고 싶어요`처럼 증상과 작업 희망이 함께 있으면
+두 정보를 같은 턴에 사용한다. `안 나와서`·`안 들어와서`의 연결 어미를 방문 요청으로
+읽지 않으며, `수리하고 싶어요`를 명시적인 단일 작업 요청에 포함한다.
+
+- 모델이 작업 유형을 놓쳐도 단독 현재 희망 또는 구체적인 현재 증상에 이어진 점검·수리
+  희망만 고객 원문으로 보완한다. 거절·과거·인용·조건부·복수 작업 선택은 이 보완에서 제외한다.
+- 현재의 명시적인 단일 작업 희망은 방문 목적 질문에 대한 작업 선택으로도 인식해,
+  이미 선택한 작업을 다시 묻지 않는다.
+- 사진을 함께 보낸 경우 판독 정보와 증상·작업 선택을 같은 요청에서 처리한다.
+- 증상 등 필수정보가 확인되고 작업이 제공·허용되며 안전 문제가 없으면 기존 예약 안내로
+  진행한다. 자동 예약 OFF·안전·사람 연결·교체 대상 확인 정책과 API 형식은 유지한다.
+
+변경 파일: `app/intake/intent_rules.py`(방문 요청 오인 방지),
+`app/intake/work_category_rules.py`(현재 작업 희망 인식),
+`tests/test_symptom_work_request.py`(증상·사진·비용·작업 선택 회귀 검증).
+
+검증: 관련 테스트 **222개**, 전체 **1,230개 통과**, Ruff 린트·포맷 검사 **112개 파일 통과**,
+`git diff --check` 통과. Windows 임시 폴더 접근이 허용된 환경에서 전체 테스트를 실행했다.
+실제 Bedrock·Spring·개발서버 연결은 검증하지 않았다.
+
+```powershell
+$trackedTests = @(git ls-files 'tests/test_*.py' | Sort-Object -Unique)
+& .\.venv\Scripts\python.exe -X utf8 -m pytest -q @trackedTests tests/test_symptom_work_request.py -p no:cacheprovider --tb=short
+```
+
 ## 비용 부가질문과 상담 단계 유지 (2026-12-15)
 
 관련 기능은 C-07·C-09이며 API 6.2·6.3의 필드와 타입은 변경하지 않는다.
