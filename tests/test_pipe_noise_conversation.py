@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from app.intake.contracts import ExistingField
+from app.intake.contracts import ExistingField, Photo
 from app.intake.graph import build_workflow
 from app.intake.rules import load_rules
 from app.intake.symptom_rules import is_specific_symptom, pipe_noise_target
@@ -161,6 +161,71 @@ def test_noise_does_not_overwrite_owner_symptom_or_skip_conflict_question():
     assert [c.fieldKey for c in result.conflicts] == ["symptom"]
     assert result.nextAction.targetFieldKeys == ["symptom"]
     assert PIPE_NOISE_WORK_QUESTION not in result.reply.content
+
+
+def repeated_noise_request(original, repeated, source="CUSTOMER"):
+    req = chat(
+        ("AI", GREETING),
+        ("CUSTOMER", original),
+        ("AI", PIPE_NOISE_WORK_QUESTION),
+        ("CUSTOMER", repeated),
+        ask_counts={"work_category": 0},
+    )
+    req.fields = [
+        ExistingField(
+            fieldKey="symptom",
+            value=original,
+            source=source,
+            status="CONFIRMED",
+            messageId=101,
+            photoId=56 if source == "PHOTO" else None,
+        )
+    ]
+    if source == "PHOTO":
+        req.photos = [Photo(photoId=56, messageId=101, imageUrl="https://example.org/photo.jpg")]
+    return req
+
+
+@pytest.mark.parametrize("target", ["배관", "파이프"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_equivalent_customer_noise_reports_keep_work_question(target, reverse):
+    original, repeated = f"{target}에서 이상한 소리가 나요", f"{target}에서 소음이 나요"
+    if reverse:
+        original, repeated = repeated, original
+    req = repeated_noise_request(original, repeated)
+    result = run(req, FakeProvider(work_category=None))
+    assert not result.conflicts
+    assert result.facts[0].value == repeated
+    assert result.facts[0].source == "CUSTOMER"
+    assert result.facts[0].evidence.messageId == 103
+    assert result.nextAction.targetFieldKeys == ["work_category"]
+    assert result.reply.content == WORK_CATEGORY_RETRY_QUESTIONS[0]
+
+
+@pytest.mark.parametrize("source", ["OWNER", "PHOTO"])
+def test_equivalent_noise_does_not_override_non_customer_sources(source):
+    req = repeated_noise_request(
+        "파이프에서 이상한 소리가 나요", "파이프에서 소음이 나요", source=source
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert not result.facts
+    assert [c.fieldKey for c in result.conflicts] == ["symptom"]
+    assert result.nextAction.targetFieldKeys == ["symptom"]
+
+
+@pytest.mark.parametrize(
+    "original,repeated",
+    [
+        ("파이프에서 이상한 소리가 나요", "배관에서 소음이 나요"),
+        ("파이프에서 이상한 소리가 나요", "난방이 안 돼요"),
+        ("파이프에서 이상한 소리가 나요. 온수가 안 나와요", "파이프에서 소음이 나요"),
+    ],
+)
+def test_different_or_mixed_symptoms_are_not_noise_equivalents(original, repeated):
+    req = repeated_noise_request(original, repeated)
+    result = run(req, FakeProvider(work_category=None))
+    assert [c.fieldKey for c in result.conflicts] == ["symptom"]
+    assert result.nextAction.targetFieldKeys == ["symptom"]
 
 
 def test_async_extraction_uses_the_same_noise_fallback():

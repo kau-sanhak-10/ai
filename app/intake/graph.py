@@ -513,7 +513,19 @@ def build_workflow(
                 and len(unique) > 1
                 and all(v.source == "CUSTOMER" and heating_complaint(v.value) for v in candidates)
             )
-            if len(unique) > 1 and not heating_update:
+            # 같은 대상의 소음 재설명만 동등하게 본다. 다른 증상·사진·OWNER 값은 재확인한다.
+            noise_targets = (
+                {pipe_noise_target(v.value) for v in candidates}
+                if field_key == "symptom"
+                else set()
+            )
+            pipe_noise_update = (
+                len(unique) > 1
+                and len(noise_targets) == 1
+                and None not in noise_targets
+                and all(v.source == "CUSTOMER" for v in candidates)
+            )
+            if len(unique) > 1 and not (heating_update or pipe_noise_update):
                 conflicts.append(Conflict(fieldKey=field_key, candidates=candidates))
                 # 10/26: 참고정보 충돌로 질문 한도에 도달한 경우만 미확인 제안.
                 # OWNER 출처는 AI가 변경할 수 없고, 필수정보 충돌은 계속 차단한다.
@@ -538,7 +550,7 @@ def build_workflow(
             if existing and existing.source == "OWNER":
                 # 사장님 수정값은 어떤 AI 출력으로도 덮어쓰지 않는다.
                 continue
-            if existing_confirmed and not heating_update:
+            if existing_confirmed and not (heating_update or pipe_noise_update):
                 continue
             if confirmed:
                 item = confirmed[-1]
