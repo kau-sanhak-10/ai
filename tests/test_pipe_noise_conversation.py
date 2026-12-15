@@ -214,18 +214,64 @@ def test_equivalent_noise_does_not_override_non_customer_sources(source):
 
 
 @pytest.mark.parametrize(
-    "original,repeated",
+    "original,repeated,merged",
     [
-        ("파이프에서 이상한 소리가 나요", "배관에서 소음이 나요"),
-        ("파이프에서 이상한 소리가 나요", "난방이 안 돼요"),
-        ("파이프에서 이상한 소리가 나요. 온수가 안 나와요", "파이프에서 소음이 나요"),
+        (
+            "파이프에서 이상한 소리가 나요",
+            "배관에서 소음이 나요",
+            "파이프에서 이상한 소리가 나요, 배관에서 소음이 나요",
+        ),
+        (
+            "파이프에서 이상한 소리가 나요",
+            "난방이 안 돼요",
+            "난방이 안 돼요, 파이프에서 이상한 소리가 나요",
+        ),
+        (
+            "파이프에서 이상한 소리가 나요. 온수가 안 나와요",
+            "파이프에서 소음이 나요",
+            "파이프에서 이상한 소리가 나요. 온수가 안 나와요, 파이프에서 소음이 나요",
+        ),
     ],
 )
-def test_different_or_mixed_symptoms_are_not_noise_equivalents(original, repeated):
+def test_different_or_mixed_symptoms_are_preserved_as_additions(original, repeated, merged):
     req = repeated_noise_request(original, repeated)
     result = run(req, FakeProvider(work_category=None))
+    # 같은 소음의 재설명은 아니지만, 모순 없는 추가 증상은 develop의 병합 정책을 따른다.
+    assert pipe_noise_target(original) != pipe_noise_target(repeated)
+    assert result.conflicts == []
+    assert len(result.facts) == 1
+    fact = result.facts[0]
+    assert fact.fieldKey == "symptom"
+    assert fact.status == "CONFIRMED"
+    assert fact.source == "CUSTOMER"
+    assert fact.value == merged
+    assert fact.evidence.messageId == 103
+    assert result.nextAction.action == "ASK_MORE_INFO"
+    assert result.nextAction.targetFieldKeys == ["work_category"]
+    assert result.reply.content == WORK_CATEGORY_RETRY_QUESTIONS[0]
+
+
+def test_contradicting_heating_report_with_noise_still_requires_confirmation():
+    repeated = "난방은 잘 돼요. 파이프에서 소음이 나요"
+    req = repeated_noise_request("난방이 안 돼요. 파이프에서 이상한 소리가 나요", repeated)
+    result = run(
+        req,
+        FakeProvider(
+            work_category=None,
+            text_facts=[
+                dict(
+                    fieldKey="symptom",
+                    value=repeated,
+                    source="CUSTOMER",
+                    evidence={"messageId": 103},
+                    observedText=repeated,
+                )
+            ],
+        ),
+    )
     assert [c.fieldKey for c in result.conflicts] == ["symptom"]
     assert result.nextAction.targetFieldKeys == ["symptom"]
+    assert result.facts == []
 
 
 def test_async_extraction_uses_the_same_noise_fallback():
