@@ -34,6 +34,14 @@ MAKER_NAMES = {
     "DAESUNG": "대성쎌틱",
     "LOTTE": "롯데기공",
 }
+# 조절기 모델명 앞부분 -> 제조사 (공식 조절기 설명서 기준: 나비엔 NR-25S·40S·60DS·63S,
+# 귀뚜라미 CTR-5700plus·7700·NCTR-70, 대성 DCR-11·21B·DR-100·240N·DSR-225E).
+# 로고를 못 읽어도 조절기 모델명을 읽었으면 제조사를 채운다.
+CONTROLLER_MAKERS = (
+    (re.compile(r"N?CTR-?\d"), "KITURAMI"),
+    (re.compile(r"NR-?\d"), "KD_NAVIEN"),
+    (re.compile(r"(?:DCR|DSR|DR)-?\d"), "DAESUNG"),
+)
 CLASS_ALIASES = {
     "controller": "boiler_controller",
     "nameplate": "boiler_nameplate",
@@ -344,6 +352,14 @@ def extract_pixels(
     return {**result, "guidance": unreadable_target(image, result, detections + visual, tokens)}
 
 
+def controller_maker(controller_model: str | None) -> str | None:
+    """조절기 모델명 앞부분으로 제조사 코드를 찾는다. 모르는 이름이면 None."""
+    if not controller_model:
+        return None
+    text = re.sub(r"\s+", "", controller_model).upper()
+    return next((maker for pattern, maker in CONTROLLER_MAKERS if pattern.match(text)), None)
+
+
 def photo_observations(result: dict, photo_id: int) -> Understanding:
     guidance = result.get("guidance")
     photo_guidance = PhotoGuidance(photoId=photo_id, **guidance) if guidance else None
@@ -376,6 +392,15 @@ def photo_observations(result: dict, photo_id: int) -> Understanding:
                 evidence=Evidence(photoId=photo_id),
                 unconfirmedReason=None if value else "PHOTO_UNREADABLE",
             )
+        )
+    fields = {item.fieldKey: index for index, item in enumerate(observations)}
+    if (
+        "controller_model" in fields
+        and not observations[fields["manufacturer"]].value
+        and (maker := controller_maker(observations[fields["controller_model"]].value))
+    ):
+        observations[fields["manufacturer"]] = observations[fields["manufacturer"]].model_copy(
+            update={"value": MAKER_NAMES[maker], "unconfirmedReason": None}
         )
     return Understanding(observations=observations, photoGuidance=photo_guidance)
 
