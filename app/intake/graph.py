@@ -31,6 +31,7 @@ from app.intake.contracts import (
     IntentEvidence,
     Interpretation,
     ManualHit,
+    Message,
     NextAction,
     Photo,
     PhotoGuidance,
@@ -110,6 +111,13 @@ _SCHEDULE_REPLIES = (
     "접수된 정보를 바탕으로 방문 가능한 시간을 확인해 주세요.",
 )
 OWNER_CHECK_REPLY = "이 부분은 사장님 확인이 필요해서 전달해 두었어요. 확인되면 안내해 드릴게요."
+
+
+def _answered_photo_only(messages: list[Message], reply: Message) -> bool:
+    """reply 바로 앞 고객 메시지들이 글 없이 사진만이었는지."""
+    index = next(i for i, m in enumerate(messages) if m is reply)
+    block = list(takewhile(lambda m: m.sender == "CUSTOMER", reversed(messages[:index])))
+    return bool(block) and not any(m.content.strip() for m in block)
 
 
 class IntakeState(TypedDict, total=False):
@@ -664,6 +672,9 @@ def build_workflow(
                 m.content.strip()
                 for m in takewhile(lambda m: m.sender == "CUSTOMER", reversed(req.messages))
             )
+            # 같은 질문은 한 번만 그대로 다시 묻는다. 앞 질문도 사진만 받은 뒤 나온 것이면
+            # 보통 보완 질문으로 넘겨 askCounts에 세고, 한도에 닿으면 사장님 확인으로 넘긴다.
+            and not _answered_photo_only(req.messages, previous)
         ):
             return {
                 "stage": "DECIDE",
