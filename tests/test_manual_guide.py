@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from app.intake.graph import GUIDE_ALREADY_SENT_REPLY
 from app.intake.manual_guide import (
     ASK_OWNER,
     ask_owner_text,
@@ -291,3 +292,69 @@ def test_power_failure_does_not_pull_in_powered_heating_rows(model):
     heating = symptom_guide("KITURAMI", model, "난방이 안 돼요")
     assert heating is not None
     assert "순환펌프" in heating.text
+
+
+def _messages(*pairs):
+    return [
+        {
+            "messageId": i,
+            "sender": sender,
+            "content": content,
+            "createdAt": f"2026-12-15T10:0{i}:00+09:00",
+        }
+        for i, (sender, content) in enumerate(pairs, start=1)
+    ]
+
+
+def test_side_question_after_guide_says_it_was_already_explained():
+    guide = error_code_guide("KD_NAVIEN", "NCB353-22K", "E003")
+    assert guide is not None
+    req = navien_e003(
+        messages=_messages(
+            ("AI", f"{guide.text}\n\n다음 질문"), ("CUSTOMER", "E003 무슨 뜻이에요?")
+        )
+    )
+    result = run(req, FakeProvider())
+    assert result.nextAction.action == "ANSWER_SIDE_QUESTION"
+    assert result.reply.content == GUIDE_ALREADY_SENT_REPLY
+    assert "근거가 없어" not in result.reply.content
+    assert result.interpretations == []
+
+
+def test_side_question_without_manual_still_says_no_evidence():
+    req = payload(
+        fields=[field("symptom", "난방이 안 돼요"), field("error_code", "E003")],
+        messages=_messages(("CUSTOMER", "E003 무슨 뜻이에요?")),
+    )
+    result = run(req, FakeProvider())
+    assert result.nextAction.action == "ANSWER_SIDE_QUESTION"
+    assert "근거가 없어" in result.reply.content
+
+
+def test_removed_section_drops_its_manual_source():
+    power = symptom_guide("KITURAMI", "트윈알파-16H", "전원이 안 켜져요")
+    both = symptom_guide("KITURAMI", "트윈알파-16H", "전원이 안 켜지고 난방도 안 돼요")
+    assert power is not None and both is not None
+    assert {r.sourceFile for r in both.references} == {"twinalpha.pdf", "twinalpha-N.pdf"}
+    rest = without_sent(both, [power.text])
+    assert rest is not None
+    assert [(r.sourceFile, r.printedPage) for r in rest.references] == [("twinalpha.pdf", "28")]
+    # 뺀 묶음이 없으면 근거도 그대로
+    assert without_sent(both, []) is both
+
+
+@pytest.mark.parametrize(
+    ("symptom", "expected"),
+    [
+        ("온수는 잘 나오는데 난방이 안 돼요", ["난방"]),
+        ("난방이랑 온수 둘 다 안 돼요", ["난방", "온수"]),
+        ("가동 중 소음이 나요", ["소음"]),
+        ("보일러가 작동을 안 해요", ["가동"]),
+    ],
+)
+def test_only_failing_parts_get_guides(symptom, expected):
+    guide = symptom_guide("KD_NAVIEN", "NCB353", symptom)
+    assert guide is not None
+    heads = [section[0] for section in guide.sections]
+    words = {"난방": "난방", "온수": "온수", "소음": "소음", "가동": "가동"}
+    assert [w for w in words if any(words[w] in h for h in heads)] == expected

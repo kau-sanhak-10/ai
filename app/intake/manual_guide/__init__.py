@@ -18,6 +18,8 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 
+from app.intake.symptom_rules import _TOPIC_FAIL, _TOPIC_WORKS, _compact
+
 ASK_OWNER = "사장님께 문의하세요."
 _DIR = Path(__file__).parent
 
@@ -141,6 +143,8 @@ class Guide:
     sections: tuple[tuple[str, ...], ...] = ()
     # 오류코드 안내의 첫 줄에 보인 코드(E003·03처럼 표기만 다른 코드도 같은 안내로 본다)
     code: str = ""
+    # sections와 같은 순서로, 묶음마다 근거가 된 설명서 쪽
+    section_refs: tuple[tuple[GuideReference, ...], ...] = ()
 
 
 def _sent(lines: tuple[str, ...], code: str, sent: list[str]) -> bool:
@@ -164,7 +168,24 @@ def without_sent(guide: Guide, sent: list[str]) -> Guide | None:
         return guide
     lines = [line for section in fresh for line in section]
     has_steps = not guide.code or any(line.startswith("- ") for line in lines)
-    return replace(guide, text=_finish(lines, has_steps), sections=tuple(fresh))
+    references = guide.references
+    if len(guide.section_refs) == len(guide.sections):
+        # 남은 묶음의 근거 쪽만 남긴다(뺀 묶음의 설명서를 출처로 보이지 않게).
+        kept = set(fresh)
+        refs = [
+            ref
+            for section, section_refs in zip(guide.sections, guide.section_refs, strict=True)
+            if section in kept
+            for ref in section_refs
+        ]
+        references = tuple(dict.fromkeys(refs))
+    return replace(
+        guide,
+        text=_finish(lines, has_steps),
+        references=references,
+        sections=tuple(fresh),
+        section_refs=(),
+    )
 
 
 def _read(name: str) -> list[dict[str, str]]:
@@ -270,6 +291,7 @@ def error_code_guide(manufacturer: str | None, model: str | None, code: str | No
         references=_refs(rows),
         sections=(tuple(lines),),
         code=shown_code,
+        section_refs=(_refs(rows),),
     )
 
 
@@ -290,11 +312,18 @@ _SYMPTOM_TOPICS: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
     ("소음", re.compile(r"소음|소리|시끄"), re.compile(r"소음|소리")),
     (
         "가동",
-        re.compile(r"작동|가동|안\s*돌|점화|불이\s*안\s*붙"),
+        # '가동 중 소음'처럼 돌고 있다는 말은 가동 고장이 아니다.
+        re.compile(r"(?:작동|가동)(?!\s*중)|안\s*돌|점화|불이\s*안\s*붙"),
         re.compile(r"가동|점화|작동하지"),
     ),
     ("배기가스", re.compile(r"배기\s*가스|매연|메스꺼|어지러"), re.compile(r"배기가스")),
 )
+
+
+def _works_only(topic: str, compact: str) -> bool:
+    """'온수는 잘 나오는데'처럼 정상이라고만 말한 부분(고장이라고는 안 함)."""
+    works, fails = _TOPIC_WORKS.get(topic), _TOPIC_FAIL.get(topic)
+    return bool(works and works.search(compact)) and not (fails and fails.search(compact))
 
 
 def symptom_guide(manufacturer: str | None, model: str | None, symptom: str | None) -> Guide | None:
@@ -305,7 +334,12 @@ def symptom_guide(manufacturer: str | None, model: str | None, symptom: str | No
     no = model_key(model, manufacturer)
     if no is None or not symptom:
         return None
-    topics = [(name, table) for name, said, table in _SYMPTOM_TOPICS if said.search(symptom)]
+    compact = _compact(symptom)
+    topics = [
+        (name, table)
+        for name, said, table in _SYMPTOM_TOPICS
+        if said.search(symptom) and not _works_only(name, compact)
+    ]
     if any(name in {"난방", "온수"} for name, _ in topics):
         # '난방이 작동 안 해요'처럼 난방·온수를 말했으면 '가동 안 됨' 묶음까지 붙이지 않는다.
         topics = [(name, table) for name, table in topics if name != "가동"]
@@ -314,6 +348,7 @@ def symptom_guide(manufacturer: str | None, model: str | None, symptom: str | No
     rows = _symptom_rows().get(no, [])
     lines: list[str] = []
     sections: list[tuple[str, ...]] = []
+    section_refs: list[tuple[GuideReference, ...]] = []
     used: list[dict[str, str]] = []
     for _name, table in topics:
         matched = [
@@ -336,6 +371,7 @@ def symptom_guide(manufacturer: str | None, model: str | None, symptom: str | No
             )
             if section not in sections:
                 sections.append(section)
+                section_refs.append(_refs(matched))
                 lines.extend(section)
     if not lines:
         return None
@@ -345,4 +381,5 @@ def symptom_guide(manufacturer: str | None, model: str | None, symptom: str | No
         text=_finish(lines, True),
         references=_refs(used),
         sections=tuple(sections),
+        section_refs=tuple(section_refs),
     )

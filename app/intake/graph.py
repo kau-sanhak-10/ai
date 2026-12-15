@@ -41,7 +41,13 @@ from app.intake.contracts import (
     Usage,
 )
 from app.intake.intent_rules import intent_evidence_supports, normalize_customer_intent
-from app.intake.manual_guide import Guide, error_code_guide, symptom_guide, without_sent
+from app.intake.manual_guide import (
+    ASK_OWNER,
+    Guide,
+    error_code_guide,
+    symptom_guide,
+    without_sent,
+)
 from app.intake.providers import AsyncExtractionProvider, ExtractionProvider
 from app.intake.rules import IntakeRules
 from app.intake.symptom_rules import (
@@ -171,13 +177,28 @@ def effective_fields(state: IntakeState) -> dict[str, str]:
     return result
 
 
+# 설명서 안내를 이미 보낸 뒤 같은 내용을 다시 물을 때(근거가 없다고 하지 않는다)
+GUIDE_ALREADY_SENT_REPLY = (
+    f"앞에서 설명서 내용을 안내해 드렸어요. 안내대로 해 봐도 안 되면 {ASK_OWNER}"
+)
+
+
 def manual_guide_for(state: IntakeState) -> Guide | None:
+    """설명서 안내 중 아직 보내지 않은 부분. 이미 다 보냈으면 None."""
+    guide = _manual_guide(state)
+    if guide is None:
+        return None
+    sent = [m.content for m in state["request"].messages if m.sender == "AI"]
+    return without_sent(guide, sent)
+
+
+def _manual_guide(state: IntakeState) -> Guide | None:
     """확인된 모델·오류코드(없으면 증상)로 설명서 안내를 찾는다.
 
     - 안전 문제가 남아 있으면(가스 냄새·연기 등, safety.flag) 고객 조치 안내를 붙이지 않는다.
     - 업체가 하지 않는 작업이면 붙이지 않는다.
     - 오류코드가 확인됐는데 표에 없으면 증상 안내로 대신하지 않는다.
-    - 이미 보낸 안내는 다시 붙이지 않고, 새로 해당하는 항목만 붙인다.
+    이미 보냈는지는 보지 않는다(manual_guide_for가 거른다).
     """
     req = state["request"]
     action = state.get("nextAction")
@@ -202,9 +223,7 @@ def manual_guide_for(state: IntakeState) -> Guide | None:
         if code
         else symptom_guide(manufacturer, model, fields.get("symptom"))
     )
-    if guide is None:
-        return None
-    return without_sent(guide, [m.content for m in req.messages if m.sender == "AI"])
+    return guide
 
 
 def guide_interpretation(guide: Guide) -> Interpretation:
@@ -1089,6 +1108,13 @@ def build_workflow(
                     "stage": "SUMMARY",
                     "reply": Reply(content=guide.text),
                     "interpretations": [guide_interpretation(guide)],
+                }
+            if _manual_guide(state) is not None:
+                # 설명서 근거는 있고 이미 안내했다. 같은 안내를 반복하지 않는다.
+                return {
+                    "stage": "SUMMARY",
+                    "reply": Reply(content=GUIDE_ALREADY_SENT_REPLY),
+                    "interpretations": [],
                 }
             content = "확인 가능한 제품별 매뉴얼 근거가 없어 단정하여 안내하기 어렵습니다."
         else:
