@@ -133,3 +133,191 @@ def is_specific_symptom(value: str) -> bool:
         for pattern in (_TARGET_STATE, _ROOM_TEMPERATURE, _DISPLAY_STATE, _OBSERVABLE)
         for match in pattern.finditer(clause)
     )
+
+
+# 12/15: 대화에서 여러 증상을 말하면 하나로 합친다. 예) '난방이 안 돼요' + '온수가 안 나와요'
+# → '난방 및 온수 안 됨'. 고장 부위(주제)만 뽑고, 그 밖의 설명은 고객 문장 그대로 남긴다.
+_TOPIC_ORDER = ("난방", "온수", "전원")
+_DEGREE = r"(?:전혀|계속|자꾸|갑자기|아예|잘|제대로|정상적으로|거의|완전히)*"
+_PARTICLE = r"(?:이|가|은|는|도|만|쪽|상태|에서|의)*"
+_TOPIC_FAIL = {
+    "난방": re.compile(
+        r"(?:난방|방바닥|바닥|실내|방)"
+        + _PARTICLE
+        + _DEGREE
+        + r"(?:안(?:돼|되|된|됩|됨|따뜻|들어)|(?:따뜻해지|따뜻하|작동하|들어오)지않|"
+        r"차갑|차가워|미지근|불량|불작동|먹통)"
+    ),
+    "온수": re.compile(
+        r"(?:온수|따뜻한물|뜨거운물|더운물)"
+        + _PARTICLE
+        + _DEGREE
+        + r"(?:안(?:나[오와옴옵온]|돼|되|된|됩|됨|뜨거)|(?:나오|작동하)지않|"
+        r"차갑|차가워|미지근|불량|불작동|먹통)"
+    ),
+    "전원": re.compile(
+        r"(?:전원|화면|표시창|보일러)" + _PARTICLE + r"(?:전혀|아예|갑자기)*"
+        r"(?:안(?:켜|들어)|(?:켜지|들어오)지않)"
+    ),
+}
+# '온수는 나오고 난방이 안 돼요'처럼 앞서 말한 고장이 정상이라고 하면 합치지 않는다.
+# '난방이 잘 돼요'처럼 이/가도 정정으로 본다. '온수가 나오지 않아요'는 정상이 아니다.
+_WORKS_TAIL = r"(?:은|는|도|이|가)(?:잘|제대로|정상적으로)?"
+_NOT_NEGATED = r"(?!하?지(?:않|못|도않))"
+_TOPIC_WORKS = {
+    "난방": re.compile(
+        r"(?:난방|방바닥|바닥|방)" + _WORKS_TAIL + r"(?:돼|되|됩|따뜻)" + _NOT_NEGATED
+    ),
+    "온수": re.compile(
+        r"(?:온수|따뜻한물|뜨거운물|더운물)"
+        + _WORKS_TAIL
+        + r"(?:나[오와옵옴]|돼|되|됩)"
+        + _NOT_NEGATED
+    ),
+    "전원": re.compile(
+        r"(?:전원|화면|표시창|보일러)" + _WORKS_TAIL + r"(?:켜[져지]|들어와)" + _NOT_NEGATED
+    ),
+}
+# 이미 합친 값('난방 및 온수 안 됨', '난방, 온수 및 전원 안 됨')을 다시 읽는다.
+_MERGED = re.compile(r"((?:난방|온수|전원)(?:(?:,|및)(?:난방|온수|전원))*)안됨")
+
+
+def _compact(value: str) -> str:
+    return re.sub(r"\s+", "", value).rstrip(".!?。！？")
+
+
+def _topics(value: str) -> tuple[list[str], bool]:
+    """(고장 주제 목록, 주제 밖 증상이 남았는지)"""
+    compact = _compact(value)
+    if merged := _MERGED.fullmatch(compact):
+        found = re.findall(r"난방|온수|전원", merged.group(1))
+        return list(dict.fromkeys(found)), False
+    hits: list[tuple[int, str]] = []
+    rest = compact
+    for topic, pattern in _TOPIC_FAIL.items():
+        for match in pattern.finditer(compact):
+            if not _UNASSERTED_STATE.match(compact[match.end() :]):
+                hits.append((match.start(), topic))
+        rest = pattern.sub(" ", rest)
+    ordered = list(dict.fromkeys(topic for _, topic in sorted(hits)))
+    return ordered, bool(ordered) and is_specific_symptom(rest)
+
+
+def _topic_head(topics: list[str]) -> str:
+    names = [t for t in _TOPIC_ORDER if t in topics]
+    joined = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " 및 " + names[-1]
+    return joined + " 안 됨"
+
+
+def symptom_summary(value: str) -> str:
+    """확인 질문에 보일 짧은 증상. 난방·온수·전원 고장은 'A 안 됨', 그 밖은 고객 표현 그대로."""
+    topics, _ = _topics(value)
+    if topics:
+        return _topic_head(topics)
+    return value.strip().rstrip(".!?。！？")
+
+
+# 12/15: 고객이 증상을 바꿔 말하면 덕구가 'oo → oo'로 보여 주고 확인받는다.
+SYMPTOM_CHANGE_INTRO = "말씀하신 증상이 처음과 달라서 확인할게요."
+SYMPTOM_CHANGE_ASK = "맞으면 '네', 아니면 맞는 증상을 알려 주세요."
+_CHANGE_LINE = re.compile(r"^증상: (.+) → (.+)$", re.M)
+
+
+def symptom_change_question(before: str, after: str) -> str:
+    return f"{SYMPTOM_CHANGE_INTRO}\n증상: {before} → {after}\n{SYMPTOM_CHANGE_ASK}"
+
+
+def asked_symptom_change(content: str) -> str | None:
+    """덕구의 확인 질문이면 바뀐 뒤 증상을 돌려준다."""
+    if SYMPTOM_CHANGE_INTRO not in content or SYMPTOM_CHANGE_ASK not in content:
+        return None
+    match = _CHANGE_LINE.search(content)
+    return match.group(2).strip() if match else None
+
+
+def symptoms_contradict(values: list[str]) -> bool:
+    """뒤에 말한 내용이 앞서 말한 고장을 '된다'고 바로잡으면 True."""
+    failing: set[str] = set()
+    for value in values:
+        compact = _compact(value)
+        if any(_TOPIC_WORKS[t].search(compact) for t in failing):
+            return True
+        failing.update(_topics(value)[0])
+    return False
+
+
+# 이미 합친 값의 앞부분('난방, 온수 및 전원 안 됨')과 뒤에 붙은 다른 증상을 나눈다.
+_MERGED_PREFIX = re.compile(
+    r"^\s*((?:난방|온수|전원)(?:\s*(?:,|및)\s*(?:난방|온수|전원))*\s*안\s*됨)\s*(?:,(.*))?$",
+    re.S,
+)
+_CLAUSE_END = re.compile(r"(?<=[.!?。！？])\s+|\s*[,，]\s*|\n+")
+# 고장 문장을 지운 뒤 남아도 뜻이 없는 이음말·어미
+_FILLER = re.compile(
+    r"(?:그리고|그런데|근데|또|및|고|요|어요|아요|는데|은데|인데|서|며|구요|네요|[.!?~。！？])"
+)
+
+
+def _clean(text: str) -> str:
+    text = re.sub(r"^\s*(?:그리고|그런데|근데|또)\s+", "", text)
+    return text.strip().rstrip(".!?~。！？").strip()
+
+
+def _split(value: str) -> tuple[list[str], list[str]]:
+    """(고장 주제, 그 밖의 설명). 설명은 고객 표현 그대로 남긴다.
+
+    한 문장 안에서 고장과 다른 설명을 안전하게 나눌 수 없으면 그 문장을 통째로 남긴다.
+    """
+    if _MERGED.fullmatch(_compact(value)):
+        return _topics(value)[0], []
+    topics: list[str] = []
+    extras: list[str] = []
+    for clause in _CLAUSE_END.split(value):
+        clause = _clean(clause)
+        if not clause:
+            continue
+        found = _topics(clause)[0]
+        if not found:
+            extras.append(clause)
+            continue
+        topics.extend(t for t in found if t not in topics)
+        leftover = _compact(clause)
+        for pattern in (*_TOPIC_FAIL.values(), *_TOPIC_WORKS.values()):
+            leftover = pattern.sub("", leftover)
+        if re.search(r"[가-힣A-Za-z0-9]{2,}", _FILLER.sub("", leftover)):
+            extras.append(clause)
+    return topics, extras
+
+
+def merge_symptoms(values: list[str]) -> str:
+    """여러 증상 값을 하나로. 주제가 둘 이상이면 'A 및 B 안 됨'에 다른 설명을 이어 붙인다.
+
+    주제가 하나뿐이면 가장 최근 고객 표현을 그대로 두고, 거기 없는 설명만 덧붙인다.
+    """
+    expanded: list[str] = []
+    for value in values:
+        if not value or not value.strip():
+            continue
+        if merged := _MERGED_PREFIX.match(value):
+            expanded.append(merged.group(1))
+            expanded += [t for t in (merged.group(2) or "").split(",") if t.strip()]
+        else:
+            expanded.append(value)
+    topics: list[str] = []
+    extras: list[str] = []
+    topic_values: list[str] = []
+    for value in expanded:
+        found, more = _split(value)
+        topics.extend(t for t in found if t not in topics)
+        if found:
+            topic_values.append(value.strip())
+        for extra in more:
+            if not any(_compact(extra) == _compact(e) for e in extras):
+                extras.append(extra)
+    if len(topics) >= 2:
+        return ", ".join([_topic_head(topics), *extras])
+    if topic_values:
+        latest = topic_values[-1]
+        rest = [e for e in extras if _compact(e) not in _compact(latest)]
+        return ", ".join([latest, *rest])
+    return ", ".join(extras)

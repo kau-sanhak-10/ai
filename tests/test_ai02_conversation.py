@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from app.intake.context import PROMPT_VERSION
 from app.intake.contracts import CategoryDecision, Message, Photo
 from app.intake.providers import ExtractedValue, ModelOutput, OpenAIExtractionProvider
+from app.intake.symptom_rules import merge_symptoms
 from app.main import create_app
 from simulate_ilro_multiturn import SimulatedSpring
 from tests.bedrock_fakes import bedrock_response, sdk_client, sdk_session
@@ -70,7 +71,7 @@ def test_api_passes_current_state_and_question_context_in_one_model_call(
     assert response.status_code == 200
     result = response.json()["result"]
     assert result["nextAction"]["action"] == "CHECK_SCHEDULE"
-    assert result["facts"][0]["value"] == value
+    assert result["facts"][0]["value"] == merge_symptoms([value])
     assert result["facts"][0]["status"] == "CONFIRMED"
     assert result["facts"][0]["unconfirmedReason"] is None
     assert result["facts"][0]["evidence"]["messageId"] == 900
@@ -194,7 +195,6 @@ def test_explicit_customer_correction_replaces_previous_statement_without_reaski
     [
         {"source": "OWNER"},
         {"source": "PHOTO"},
-        {"explicit": False},
         {"flag": False},
     ],
 )
@@ -206,6 +206,17 @@ def test_correction_does_not_bypass_owner_photo_or_provenance_guards(options, va
     assert result.conflicts
     assert result.nextAction.action == "ASK_MORE_INFO"
     assert not result.facts
+
+
+@pytest.mark.parametrize("value", ["온수가 안 나와요", "온수 불작동"])
+def test_unflagged_new_symptom_is_added_not_conflicted(value):
+    # 정정이라는 말 없이 새 증상을 말하면 앞 증상에 더한다('난방 및 온수 안 됨').
+    req, observation = correction_request(explicit=False)
+    observation["value"] = value
+    result = run(req, FakeProvider(text_facts=[observation]))
+    assert result.conflicts == []
+    assert [(f.value, f.status) for f in result.facts] == [("난방 및 온수 안 됨", "CONFIRMED")]
+    assert result.facts[0].evidence.messageId == 900
 
 
 def test_explicit_retraction_to_unknown_clears_old_confirmed_value():
