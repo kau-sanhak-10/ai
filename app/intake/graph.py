@@ -46,9 +46,14 @@ from app.intake.providers import AsyncExtractionProvider, ExtractionProvider
 from app.intake.rules import IntakeRules
 from app.intake.symptom_rules import (
     GAS_LEAK_REASON,
+    asked_symptom_change,
     heating_complaint,
     is_specific_symptom,
+    merge_symptoms,
     reports_possible_gas_leak,
+    symptom_change_question,
+    symptom_summary,
+    symptoms_contradict,
 )
 from app.intake.unclear_rules import (
     UNCLEAR_ESCALATION_REPLY,
@@ -69,12 +74,14 @@ from app.intake.work_category_rules import (
     WorkCategoryFollowup,
     inspection_repair_followup,
     inspection_suggestion_followup,
+    is_agreement,
     is_inspection_suggestion,
     normalize_work_category,
     visit_purpose_followup,
 )
 
 UNCLEAR_REASK_REASON = "고객 답변을 이해하지 못해 앞 질문을 쉽게 다시 물음"
+PHOTO_ONLY_REASON = "사진만 보낸 경우 앞 질문 유지"
 HEATING_QUESTION = "방이 따뜻해지지 않는군요. 난방만 안 되나요, 아니면 온수도 안 나오나요?"
 UNCLEAR_ESCALATION_REASON = "고객 답변을 두 번 연속 이해하지 못함"
 WORK_UNRESOLVED_REASON = "작업 유형을 끝내 확인할 수 없음"
@@ -551,7 +558,26 @@ def build_workflow(
                 and len(unique) > 1
                 and all(v.source == "CUSTOMER" and heating_complaint(v.value) for v in candidates)
             )
-            if len(unique) > 1 and not heating_update:
+            # 12/15: 다른 증상을 더 말하면 충돌이 아니라 증상 추가다('난방 및 온수 안 됨').
+            # 앞서 말한 고장이 정상이라고 바로잡는 말이 섞이면 지금처럼 다시 확인한다.
+            symptom_added = (
+                field_key == "symptom"
+                and len(unique) > 1
+                and not heating_update
+                and not (existing and existing.source == "OWNER")
+                and all(v.source == "CUSTOMER" for v in candidates)
+                and not symptoms_contradict([v.value for v in candidates])
+                and not (
+                    latest_customer is not None
+                    and (
+                        is_explicit_correction(latest_customer.content)
+                        or symptoms_contradict(
+                            [*(v.value for v in candidates), latest_customer.content]
+                        )
+                    )
+                )
+            )
+            if len(unique) > 1 and not heating_update and not symptom_added:
                 conflicts.append(Conflict(fieldKey=field_key, candidates=candidates))
                 # 10/26: 참고정보 충돌로 질문 한도에 도달한 경우만 미확인 제안.
                 # OWNER 출처는 AI가 변경할 수 없고, 필수정보 충돌은 계속 차단한다.
@@ -576,14 +602,19 @@ def build_workflow(
             if existing and existing.source == "OWNER":
                 # 사장님 수정값은 어떤 AI 출력으로도 덮어쓰지 않는다.
                 continue
-            if existing_confirmed and not heating_update:
+            if existing_confirmed and not heating_update and not symptom_added:
                 continue
             if confirmed:
                 item = confirmed[-1]
+                value = item.value
+                if field_key == "symptom" and not heating_update:
+                    value = merge_symptoms([v.value for v in candidates])
+                    if existing_confirmed and existing and value == existing.value:
+                        continue
                 facts.append(
                     Fact(
                         fieldKey=field_key,
-                        value=item.value,
+                        value=value,
                         source=item.source,
                         status="CONFIRMED",
                         evidence=item.evidence,
@@ -606,6 +637,31 @@ def build_workflow(
                             evidence=unreadable.evidence,
                         )
                     )
+        # 12/15: 덕구가 '증상: A → B'로 확인한 뒤 고객이 '네'라고 하면 B로 확정한다.
+        latest, previous = latest_customer_and_previous_reply(state["request"].messages)
+        changed = (
+            asked_symptom_change(previous.content)
+            if previous is not None and previous.sender == "AI"
+            else None
+        )
+        symptom_before = originals.get("symptom")
+        if (
+            changed
+            and latest is not None
+            and is_agreement(latest.content)
+            and not (symptom_before and symptom_before.source == "OWNER")
+        ):
+            conflicts = [c for c in conflicts if c.fieldKey != "symptom"]
+            facts = [f for f in facts if f.fieldKey != "symptom"]
+            facts.append(
+                Fact(
+                    fieldKey="symptom",
+                    value=changed,
+                    source="CUSTOMER",
+                    status="CONFIRMED",
+                    evidence=Evidence(messageId=latest.messageId),
+                )
+            )
         return {"stage": "EXTRACT", "facts": facts, "conflicts": conflicts}
 
     def check_rules(state: IntakeState) -> dict:
@@ -645,6 +701,29 @@ def build_workflow(
                 ),
             }
         latest, previous = latest_customer_and_previous_reply(req.messages)
+        # 사진은 증상·작업 선택에 대한 대답이 아니다. 연달아 보낸 글이 있으면 함께 판단한다.
+        if (
+            latest
+            and not latest.content.strip()
+            and any(p.messageId == latest.messageId for p in pending_photos(state))
+            and previous
+            and previous.sender == "AI"
+            and ("work_category" in req.askCounts or "symptom" in req.askCounts)
+            and not previous.content.endswith(_SCHEDULE_REPLIES)
+            and not any(
+                m.content.strip()
+                for m in takewhile(lambda m: m.sender == "CUSTOMER", reversed(req.messages))
+            )
+        ):
+            return {
+                "stage": "DECIDE",
+                "nextAction": NextAction(
+                    action="ASK_MORE_INFO",
+                    ruleReason="MISSING_FIELD",
+                    targetFieldKeys=[],
+                    reason=PHOTO_ONLY_REASON,
+                ),
+            }
         if (
             latest is not None
             and is_unclear_reply(latest.content)
@@ -881,7 +960,11 @@ def build_workflow(
             "error_code": "오류코드",
             "symptom": "난방·온수·전원 중 어떤 부분이 작동하지 않는지",
         }
-        if action.action == "ASK_MORE_INFO" and action.reason == UNCLEAR_REASK_REASON:
+        if action.reason == PHOTO_ONLY_REASON:
+            _, previous = latest_customer_and_previous_reply(state["request"].messages)
+            assert previous is not None
+            content = previous.content.rsplit("\n\n", 1)[-1]
+        elif action.action == "ASK_MORE_INFO" and action.reason == UNCLEAR_REASK_REASON:
             _, previous = latest_customer_and_previous_reply(state["request"].messages)
             content = f"{UNCLEAR_REPLY_PREFIX} {reask_question(previous)}"
         elif action.action == "ASK_MORE_INFO":
@@ -910,7 +993,22 @@ def build_workflow(
             elif target == "symptom":
                 # 최초 질문을 제외한 횟수이므로 0부터 첫 보완 문구를 사용한다.
                 followup_count = state["request"].askCounts.get("symptom", -1)
-                if action.reason == "난방과 온수 불편 구분":
+                latest, _ = latest_customer_and_previous_reply(state["request"].messages)
+                change = next(
+                    (c for c in state.get("conflicts", []) if c.fieldKey == "symptom"), None
+                )
+                before, after = (
+                    (
+                        symptom_summary(change.candidates[0].value),
+                        symptom_summary(change.candidates[-1].value),
+                    )
+                    if change
+                    else ("", "")
+                )
+                if change and before != after:
+                    # 바뀐 증상을 'A → B'로 보여 주고 확인받는다.
+                    content = symptom_change_question(before, after)
+                elif followup_count < 0 and latest and heating_complaint(latest.content):
                     content = HEATING_QUESTION
                 elif followup_count == 0:
                     content = (
@@ -1030,6 +1128,7 @@ def build_workflow(
                     ),
                     "UNREADABLE": f"첨부한 사진에서 {target_label}의 일부 정보를 읽지 못했어요.",
                     "FILE_UNREADABLE": "첨부한 사진 파일을 읽지 못했어요.",
+                    "ANALYSIS_FAILED": "사진을 분석하지 못했어요. 글로 계속 상담할 수 있어요.",
                 }[guidance.reason]
                 content = f"{photo_status}\n\n{content}"
             readings = [
@@ -1041,6 +1140,8 @@ def build_workflow(
                 and f.value
                 and f.evidence.photoId in latest_photos
             ]
+            if not readings and not guidance and latest_photos - set(req.processedPhotoIds):
+                content = f"사진에서 읽은 정보가 없어요. 글로 계속 상담할 수 있어요.\n\n{content}"
             if readings:
                 # 다음 작업 질문에 대한 동의와 판독 확인을 섞지 않는다.
                 summary = "\n".join(readings)

@@ -221,9 +221,12 @@ def test_photo_timeout_does_not_wait_for_running_ocr(monkeypatch):
             headers={"X-Internal-Key": "internal-test-key"},
         )
         assert started.is_set() and not finished.is_set()
-        assert response.status_code == 504
-        assert response.json()["code"] == "AI_MODEL_TIMEOUT"
-        assert response.json()["result"] is None
+        assert response.status_code == 200
+        result = response.json()["result"]
+        assert result["photoGuidance"][0]["reason"] == "ANALYSIS_FAILED"
+        assert result["nextAction"]["targetFieldKeys"] == ["symptom"]
+        assert "사진을 분석하지 못했어요" in result["reply"]["content"]
+        assert not result["facts"]
     finally:
         release.set()
         if started.is_set():

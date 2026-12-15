@@ -38,7 +38,7 @@ SYMPTOM_FIELD = {
 }
 
 
-def chat(*turns, ask_counts=None, automatic=True, categories=("REPAIR", "INSPECTION")):
+def chat(*turns, ask_counts=None, automatic=True, categories=("REPAIR", "INSPECTION"), photos=None):
     """turns: (보낸 사람, 내용) 차례. 증상은 이미 확인된 상태로 둔다."""
     messages = [
         {
@@ -52,6 +52,7 @@ def chat(*turns, ask_counts=None, automatic=True, categories=("REPAIR", "INSPECT
     return payload(
         fields=[SYMPTOM_FIELD],
         messages=messages,
+        photos=photos or [],
         ask_counts=ask_counts,
         business={"activeWorkCategories": list(categories), "autoBookingEnabled": automatic},
     )
@@ -378,7 +379,59 @@ def test_later_photo_keeps_accepted_repair_without_repeating_old_readings():
     req.photos = [Photo(photoId=57, messageId=103, imageUrl="https://example.org/photo")]
     result = run(req, FakeProvider(work_category=None))
     assert result.nextAction.action == "CHECK_SCHEDULE"
-    assert result.reply.content == SCHEDULE_REPEAT_REPLY
+    assert "사진에서 읽은 정보가 없어요" in result.reply.content
+    assert result.reply.content.endswith(SCHEDULE_REPEAT_REPLY)
+
+
+@pytest.mark.parametrize("text", ["집이 좀 추워요", "방이 너무 추운데요?", "실내가 추워요"])
+def test_cold_room_is_not_a_confirmed_heating_failure(text):
+    req = chat(("AI", GREETING), ("CUSTOMER", text), categories=("REPAIR",))
+    req.fields = []
+    model = FakeProvider(
+        work_category="REPAIR",
+        text_facts=[
+            dict(
+                fieldKey="symptom",
+                value="난방이 안 돼요",
+                observedText=text,
+                source="CUSTOMER",
+                evidence={"messageId": 101},
+            )
+        ],
+    )
+    first = run(req, model)
+    assert first.nextAction.targetFieldKeys == ["symptom"]
+    assert first.facts[0].status == "UNCONFIRMED"
+    assert "난방만" in first.reply.content and "온수" in first.reply.content
+    req = chat(
+        ("AI", GREETING),
+        ("CUSTOMER", text),
+        ("AI", first.reply.content),
+        ("CUSTOMER", "난방이 잘 안되는거 같은데요?"),
+        categories=("REPAIR",),
+        ask_counts={"symptom": 0},
+    )
+    req.fields = []
+    req.photos = [Photo(photoId=56, messageId=103, imageUrl="https://example.org/photo")]
+    second = run(req, model)
+    assert second.nextAction.targetFieldKeys == ["work_category"]
+    assert not second.conflicts
+    assert "글로 계속 상담" in second.reply.content
+
+
+def test_photo_alone_preserves_question_even_at_work_limit():
+    req = chat(
+        ("AI", "이전 사진의 정보\n\n" + REPAIR_SUGGESTION),
+        ("CUSTOMER", ""),
+        categories=("REPAIR",),
+        ask_counts={"work_category": 2},
+        photos=[Photo(photoId=56, messageId=101, imageUrl="https://example.org/photo")],
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.action == "ASK_MORE_INFO"
+    assert result.nextAction.targetFieldKeys == []
+    assert result.reply.content.endswith(REPAIR_SUGGESTION)
+    assert "이전 사진" not in result.reply.content
 
 
 def test_unknown_work_does_not_finish_without_a_symptom():

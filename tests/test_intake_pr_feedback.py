@@ -7,7 +7,7 @@ import pytest
 from app.intake.contracts import IntentEvidence, Understanding
 from app.intake.intent_rules import normalize_customer_intent
 from app.intake.providers import ModelOutput, OpenAIExtractionProvider
-from app.intake.symptom_rules import is_specific_symptom
+from app.intake.symptom_rules import is_specific_symptom, merge_symptoms
 from tests.test_intake_graph import FakeProvider, payload, run, symptom
 from try_my_intake_gemini import GeminiGraphTestProvider
 
@@ -300,7 +300,7 @@ def test_symptom_needs_a_target_and_observed_state(value, specific):
         req, FakeProvider(text_facts=[{**symptom(), "value": value, "observedText": value}])
     )
     fact = result.facts[0]
-    assert fact.value == value
+    assert fact.value == (merge_symptoms([value]) if specific else value)
     assert fact.status == ("CONFIRMED" if specific else "UNCONFIRMED")
     if specific:
         assert result.nextAction.action == "CHECK_SCHEDULE"
@@ -369,23 +369,25 @@ def test_normalized_answer_confirms_previously_unconfirmed_symptom(value):
     )
     result = run(req, FakeProvider(text_facts=[{**symptom(), "value": value}]))
     assert result.conflicts == []
-    assert result.facts[0].value == value
+    assert result.facts[0].value == merge_symptoms([value])
     assert result.facts[0].status == "CONFIRMED"
     assert result.facts[0].unconfirmedReason is None
     assert result.nextAction.action == "CHECK_SCHEDULE"
 
 
-def test_distinct_symptom_observations_still_require_confirmation():
+def test_distinct_symptom_observations_are_merged():
+    # 12/15: 서로 다른 증상은 충돌이 아니라 함께 접수한다.
     result = run(
         payload(),
         FakeProvider(
             text_facts=[{**symptom(), "value": value} for value in ("온수 불작동", "난방 불작동")]
         ),
     )
-    assert result.facts == []
-    assert [conflict.fieldKey for conflict in result.conflicts] == ["symptom"]
-    assert result.nextAction.targetFieldKeys == ["symptom"]
-    assert result.nextAction.action == "ASK_MORE_INFO"
+    assert result.conflicts == []
+    assert [(f.fieldKey, f.value, f.status) for f in result.facts] == [
+        ("symptom", "난방 및 온수 안 됨", "CONFIRMED")
+    ]
+    assert result.nextAction.action == "CHECK_SCHEDULE"
 
 
 @pytest.mark.parametrize(
