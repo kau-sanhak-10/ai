@@ -207,7 +207,12 @@ class PhotoGuidance(ContractModel):
     photoId: int = Field(gt=0)
     target: Literal["LABEL", "DISPLAY", "UNKNOWN"]
     reason: Literal[
-        "TARGET_NOT_VISIBLE", "SMALL_TEXT", "BLUR_LIKELY", "UNREADABLE", "FILE_UNREADABLE"
+        "TARGET_NOT_VISIBLE",
+        "SMALL_TEXT",
+        "BLUR_LIKELY",
+        "UNREADABLE",
+        "FILE_UNREADABLE",
+        "ANALYSIS_FAILED",
     ]
 
 
@@ -216,8 +221,9 @@ class AnalyzeResult(ContractModel):
     inquiryId: int
     inputVersion: int
     ruleVersion: str
+    manualVersion: str | None = None
     promptVersion: str
-    decidedBy: Literal["RULE", "EXTERNAL_API", "SELF_MODEL", "JEV"]
+    decidedBy: Literal["RULE", "EXTERNAL_API", "SELF_MODEL"]
     modelName: str
     usage: Usage
     facts: list[Fact]

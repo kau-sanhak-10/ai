@@ -8,14 +8,17 @@ Spring DB가 유일한 원본이다. Graph의 State는 요청 동안만 존재�
 from __future__ import annotations
 
 import asyncio
+import inspect
 import operator
 import re
 from collections.abc import Callable
+from functools import wraps
 from itertools import takewhile
 from typing import Annotated, TypedDict, cast
 
 from langgraph.graph import END, START, StateGraph
 
+from app.common.response import AnalysisStage
 from app.intake.context import PROMPT_VERSION, is_explicit_correction
 from app.intake.contracts import (
     AnalyzeRequest,
@@ -40,8 +43,73 @@ from app.intake.contracts import (
 from app.intake.intent_rules import intent_evidence_supports, normalize_customer_intent
 from app.intake.providers import AsyncExtractionProvider, ExtractionProvider
 from app.intake.rules import IntakeRules
-from app.intake.symptom_rules import GAS_LEAK_REASON, is_specific_symptom, reports_possible_gas_leak
-from app.intake.work_category_rules import normalize_work_category
+from app.intake.symptom_rules import (
+    GAS_LEAK_REASON,
+    asked_symptom_change,
+    heating_complaint,
+    is_specific_symptom,
+    merge_symptoms,
+    reports_possible_gas_leak,
+    symptom_change_question,
+    symptom_summary,
+    symptoms_contradict,
+)
+from app.intake.unclear_rules import (
+    UNCLEAR_ESCALATION_REPLY,
+    UNCLEAR_REPLY_PREFIX,
+    follows_unclear_reask,
+    is_unclear_reply,
+    latest_customer_and_previous_reply,
+    reask_question,
+)
+from app.intake.work_category_rules import (
+    INSPECTION_REPAIR_QUESTION,
+    INSPECTION_SUGGESTION,
+    REPAIR_QUESTION,
+    REPAIR_SUGGESTION,
+    VISIT_PURPOSE_QUESTION,
+    WORK_CATEGORY_QUESTION,
+    WORK_CATEGORY_RETRY_QUESTIONS,
+    WorkCategoryFollowup,
+    inspection_repair_followup,
+    inspection_suggestion_followup,
+    is_agreement,
+    is_inspection_suggestion,
+    normalize_work_category,
+    visit_purpose_followup,
+)
+
+UNCLEAR_REASK_REASON = "고객 답변을 이해하지 못해 앞 질문을 쉽게 다시 물음"
+PHOTO_ONLY_REASON = "사진만 보낸 경우 앞 질문 유지"
+HEATING_QUESTION = "방이 따뜻해지지 않는군요. 난방만 안 되나요, 아니면 온수도 안 나오나요?"
+UNCLEAR_ESCALATION_REASON = "고객 답변을 두 번 연속 이해하지 못함"
+WORK_UNRESOLVED_REASON = "작업 유형을 끝내 확인할 수 없음"
+WORK_OWNER_CHECK_REASON = "방문 또는 점검·수리 요청의 작업 판단은 사장님 확인 필요"
+AUTO_BOOKING_OFF_REASON = "업체의 자동 예약이 비활성화되어 사장님 확인 필요"
+
+# 사장님 확인으로 넘길 때 고객에게 다음에 무슨 일이 일어나는지 알려 준다.
+WORK_ESCALATION_REPLY = (
+    "작업 종류는 사장님이 확인해서 정해 드릴게요. "
+    "지금까지 말씀하신 내용은 저장됐고, 사장님이 보고 연락드릴 거예요."
+)
+AUTO_BOOKING_OFF_REPLY = (
+    "접수 내용을 사장님께 전달했어요. 방문 일정은 사장님이 확인 후 안내해 드려요."
+)
+SCHEDULE_READY_REPLY = (
+    "접수에 필요한 내용은 다 받았어요. 방문정보 입력 화면으로 넘어갈게요. "
+    "연락처와 주소를 남기시면 비어 있는 방문 시간을 고를 수 있어요."
+)
+SCHEDULE_REPEAT_REPLY = (
+    "방문 시간은 채팅으로 정하지 않아요. 오른쪽 위 '접수' 버튼에서 연락처와 주소를 남기시면 "
+    "비어 있는 시간 중에서 고를 수 있어요. 접수 내용을 바꾸고 싶으시면 말씀해 주세요."
+)
+# 이미 일정 안내를 했으면 같은 문장을 되풀이하지 않는다 (예전 문장 포함)
+_SCHEDULE_REPLIES = (
+    SCHEDULE_READY_REPLY,
+    SCHEDULE_REPEAT_REPLY,
+    "접수된 정보를 바탕으로 방문 가능한 시간을 확인해 주세요.",
+)
+OWNER_CHECK_REPLY = "이 부분은 사장님 확인이 필요해서 전달해 두었어요. 확인되면 안내해 드릴게요."
 
 
 class IntakeState(TypedDict, total=False):
@@ -53,6 +121,7 @@ class IntakeState(TypedDict, total=False):
     analyzedPhotoIds: list[int]
     photoGuidance: list[PhotoGuidance]
     workCategory: CategoryDecision
+    workCategoryFollowup: WorkCategoryFollowup | None
     safety: Safety
     facts: list[Fact]
     conflicts: list[Conflict]
@@ -135,6 +204,8 @@ def build_workflow(
     *,
     manual_search: ManualSearch = no_manual_results,
     asynchronous: bool = False,
+    manual_version: str | None = None,
+    on_stage: Callable[[AnalysisStage], None] | None = None,
 ):
     """요청별 의존성만 주입한다. checkpointer, 예약·이관 실행 도구는 사용하지 않는다."""
 
@@ -164,9 +235,41 @@ def build_workflow(
             evidence=raw.intentEvidence,
             message_id=latest.messageId,
         )
+        messages = state["request"].messages
+        followup = (
+            inspection_suggestion_followup(messages)
+            or inspection_repair_followup(messages)
+            or visit_purpose_followup(messages, raw.workCategory)
+        )
+        if followup == "INSPECTION_ACCEPTED":
+            # 점검 제안에 고객이 동의함: 모델이 대화를 다시 읽어 놓쳐도 점검으로 유지한다.
+            category = CategoryDecision(value="INSPECTION", status="CONFIRMED")
+        elif followup == "REPAIR_ACCEPTED":
+            category = CategoryDecision(value="REPAIR", status="CONFIRMED")
+        elif followup is not None:
+            category = CategoryDecision(value=None, status="UNCONFIRMED")
+        else:
+            category = normalize_work_category(raw.workCategory, messages)
+        observations = raw.observations
+        if heating_complaint(latest.content):
+            # 모델이 생략하거나 다른 말로 요약해도 고객이 직접 쓴 난방 증상을 유지한다.
+            observations = [
+                item
+                for item in observations
+                if not (item.fieldKey == "symptom" and item.evidence.messageId == latest.messageId)
+            ]
+            observations.append(
+                RawObservation(
+                    fieldKey="symptom",
+                    value=latest.content.strip(),
+                    observedText=latest.content,
+                    source="CUSTOMER",
+                    evidence=Evidence(messageId=latest.messageId),
+                )
+            )
         return {
             "stage": "EXTRACT",
-            "observations": raw.observations,
+            "observations": observations,
             "intent": intent,
             "intentEvidence": raw.intentEvidence
             if intent in {"ASK_OWNER", "CALLBACK"}
@@ -175,7 +278,8 @@ def build_workflow(
                 intent, raw.intentEvidence, latest.content, latest.messageId
             )
             else None,
-            "workCategory": normalize_work_category(raw.workCategory, state["request"].messages),
+            "workCategory": category,
+            "workCategoryFollowup": followup,
             "safety": Safety(
                 flag=state["request"].safetyFlag or raw.safety.flag or gas_report,
                 reasons=safety_reasons,
@@ -214,7 +318,11 @@ def build_workflow(
         return [photo for photo in state["request"].photos if photo.photoId not in processed]
 
     def needs_immediate_owner(state: IntakeState) -> bool:
-        return state["safety"].flag or state["intent"] in {"ASK_OWNER", "CALLBACK"}
+        return (
+            state["safety"].flag
+            or state["intent"] in {"ASK_OWNER", "CALLBACK"}
+            or state.get("workCategoryFollowup") == "OWNER_CHECK"
+        )
 
     def needs_image(state: IntakeState) -> str:
         return (
@@ -394,7 +502,32 @@ def build_workflow(
                 else v.value.strip().lower()
                 for v in candidates
             }
-            if len(unique) > 1:
+            # '방이 안 따뜻해요' → '난방이 안 돼요'는 충돌이 아니라 같은 증상의 구체화.
+            heating_update = (
+                field_key == "symptom"
+                and len(unique) > 1
+                and all(v.source == "CUSTOMER" and heating_complaint(v.value) for v in candidates)
+            )
+            # 12/15: 다른 증상을 더 말하면 충돌이 아니라 증상 추가다('난방 및 온수 안 됨').
+            # 앞서 말한 고장이 정상이라고 바로잡는 말이 섞이면 지금처럼 다시 확인한다.
+            symptom_added = (
+                field_key == "symptom"
+                and len(unique) > 1
+                and not heating_update
+                and not (existing and existing.source == "OWNER")
+                and all(v.source == "CUSTOMER" for v in candidates)
+                and not symptoms_contradict([v.value for v in candidates])
+                and not (
+                    latest_customer is not None
+                    and (
+                        is_explicit_correction(latest_customer.content)
+                        or symptoms_contradict(
+                            [*(v.value for v in candidates), latest_customer.content]
+                        )
+                    )
+                )
+            )
+            if len(unique) > 1 and not heating_update and not symptom_added:
                 conflicts.append(Conflict(fieldKey=field_key, candidates=candidates))
                 # 10/26: 참고정보 충돌로 질문 한도에 도달한 경우만 미확인 제안.
                 # OWNER 출처는 AI가 변경할 수 없고, 필수정보 충돌은 계속 차단한다.
@@ -419,14 +552,19 @@ def build_workflow(
             if existing and existing.source == "OWNER":
                 # 사장님 수정값은 어떤 AI 출력으로도 덮어쓰지 않는다.
                 continue
-            if existing_confirmed:
+            if existing_confirmed and not heating_update and not symptom_added:
                 continue
             if confirmed:
                 item = confirmed[-1]
+                value = item.value
+                if field_key == "symptom" and not heating_update:
+                    value = merge_symptoms([v.value for v in candidates])
+                    if existing_confirmed and existing and value == existing.value:
+                        continue
                 facts.append(
                     Fact(
                         fieldKey=field_key,
-                        value=item.value,
+                        value=value,
                         source=item.source,
                         status="CONFIRMED",
                         evidence=item.evidence,
@@ -449,6 +587,31 @@ def build_workflow(
                             evidence=unreadable.evidence,
                         )
                     )
+        # 12/15: 덕구가 '증상: A → B'로 확인한 뒤 고객이 '네'라고 하면 B로 확정한다.
+        latest, previous = latest_customer_and_previous_reply(state["request"].messages)
+        changed = (
+            asked_symptom_change(previous.content)
+            if previous is not None and previous.sender == "AI"
+            else None
+        )
+        symptom_before = originals.get("symptom")
+        if (
+            changed
+            and latest is not None
+            and is_agreement(latest.content)
+            and not (symptom_before and symptom_before.source == "OWNER")
+        ):
+            conflicts = [c for c in conflicts if c.fieldKey != "symptom"]
+            facts = [f for f in facts if f.fieldKey != "symptom"]
+            facts.append(
+                Fact(
+                    fieldKey="symptom",
+                    value=changed,
+                    source="CUSTOMER",
+                    status="CONFIRMED",
+                    evidence=Evidence(messageId=latest.messageId),
+                )
+            )
         return {"stage": "EXTRACT", "facts": facts, "conflicts": conflicts}
 
     def check_rules(state: IntakeState) -> dict:
@@ -475,6 +638,67 @@ def build_workflow(
                     ruleReason="DONE",
                     targetFieldKeys=[],
                     reason="고객이 직접 연결 또는 회신을 요청함",
+                ),
+            }
+        if state.get("workCategoryFollowup") == "OWNER_CHECK":
+            return {
+                "stage": "DECIDE",
+                "nextAction": NextAction(
+                    action="ESCALATE_TO_OWNER",
+                    ruleReason="DONE",
+                    targetFieldKeys=[],
+                    reason=WORK_OWNER_CHECK_REASON,
+                ),
+            }
+        latest, previous = latest_customer_and_previous_reply(req.messages)
+        # 사진은 증상·작업 선택에 대한 대답이 아니다. 연달아 보낸 글이 있으면 함께 판단한다.
+        if (
+            latest
+            and not latest.content.strip()
+            and any(p.messageId == latest.messageId for p in pending_photos(state))
+            and previous
+            and previous.sender == "AI"
+            and ("work_category" in req.askCounts or "symptom" in req.askCounts)
+            and not previous.content.endswith(_SCHEDULE_REPLIES)
+            and not any(
+                m.content.strip()
+                for m in takewhile(lambda m: m.sender == "CUSTOMER", reversed(req.messages))
+            )
+        ):
+            return {
+                "stage": "DECIDE",
+                "nextAction": NextAction(
+                    action="ASK_MORE_INFO",
+                    ruleReason="MISSING_FIELD",
+                    targetFieldKeys=[],
+                    reason=PHOTO_ONLY_REASON,
+                ),
+            }
+        if (
+            latest is not None
+            and is_unclear_reply(latest.content)
+            and not any(photo.messageId == latest.messageId for photo in req.photos)
+            # 접수가 끝나 일정 안내를 한 뒤에는 다시 묻지 않고 일정 안내로 돌려보낸다
+            and not (previous is not None and previous.content.endswith(_SCHEDULE_REPLIES))
+        ):
+            if follows_unclear_reask(previous):
+                return {
+                    "stage": "DECIDE",
+                    "nextAction": NextAction(
+                        action="ESCALATE_TO_OWNER",
+                        ruleReason="LOW_CONFIDENCE",
+                        targetFieldKeys=[],
+                        reason=UNCLEAR_ESCALATION_REASON,
+                    ),
+                }
+            # 항목 보완 횟수에 넣지 않도록 대상 항목을 비운다.
+            return {
+                "stage": "DECIDE",
+                "nextAction": NextAction(
+                    action="ASK_MORE_INFO",
+                    ruleReason="MISSING_FIELD",
+                    targetFieldKeys=[],
+                    reason=UNCLEAR_REASK_REASON,
                 ),
             }
         return {"stage": "DECIDE", "nextAction": None}
@@ -558,14 +782,71 @@ def build_workflow(
                 ),
             }
         if category.status != "CONFIRMED" or category.value is None:
-            if req.askCounts.get("work_category", -1) >= rules.followupLimit:
+            if (
+                heating_complaint(latest_customer)
+                and "난방" not in latest_customer
+                and "work_category" not in req.askCounts
+                and "symptom" not in req.askCounts
+            ):
+                return {
+                    "stage": "DECIDE",
+                    "nextAction": NextAction(
+                        action="ASK_MORE_INFO",
+                        ruleReason="MISSING_FIELD",
+                        targetFieldKeys=["symptom"],
+                        reason="난방과 온수 불편 구분",
+                    ),
+                }
+            if (
+                state.get("workCategoryFollowup") == "SUGGEST_INSPECTION"
+                and "INSPECTION" not in req.business.activeWorkCategories
+            ):
+                # 수리만 가능한 업체에서도 모른다는 답 자체는 수리 동의가 아니다.
+                if (
+                    req.business.activeWorkCategories == ["REPAIR"]
+                    and req.business.autoBookingEnabled
+                    and req.askCounts.get("work_category", -1) < rules.followupLimit
+                    and not any(
+                        m.sender == "AI" and m.content.endswith(REPAIR_SUGGESTION)
+                        for m in req.messages
+                    )
+                ):
+                    return {
+                        "stage": "DECIDE",
+                        "nextAction": NextAction(
+                            action="ASK_MORE_INFO",
+                            ruleReason="MISSING_FIELD",
+                            targetFieldKeys=["work_category"],
+                            reason="수리 방문 동의 확인",
+                        ),
+                    }
+                return {
+                    "stage": "DECIDE",
+                    "nextAction": NextAction(
+                        action="COMPLETE",
+                        ruleReason="DONE",
+                        targetFieldKeys=[],
+                        reason=WORK_OWNER_CHECK_REASON,
+                    ),
+                }
+            # 점검 제안은 한 상담에서 한 번은 한도와 상관없이 해 본다.
+            suggested = any(
+                m.sender == "AI" and is_inspection_suggestion(m.content) for m in req.messages
+            )
+            first_suggestion = (
+                state.get("workCategoryFollowup") == "SUGGEST_INSPECTION" and not suggested
+            )
+            if (
+                req.askCounts.get("work_category", -1) >= rules.followupLimit
+                and not first_suggestion
+            ):
                 return {
                     "stage": "DECIDE",
                     "nextAction": NextAction(
                         action="ESCALATE_TO_OWNER",
                         ruleReason="LOW_CONFIDENCE",
                         targetFieldKeys=[],
-                        reason="작업 유형을 끝내 확인할 수 없음",
+                        reason=WORK_UNRESOLVED_REASON,
                     ),
                 }
             return {
@@ -584,7 +865,7 @@ def build_workflow(
                     action="ESCALATE_TO_OWNER",
                     ruleReason="DONE",
                     targetFieldKeys=[],
-                    reason="업체의 자동 예약이 비활성화되어 사장님 확인 필요",
+                    reason=AUTO_BOOKING_OFF_REASON,
                 ),
             }
         return {
@@ -624,22 +905,76 @@ def build_workflow(
         labels = {
             "manufacturer": "보일러 제조사",
             "model": "보일러 본체 모델명",
+            "controller_model": "조절기 모델명",
             "boiler_type": "보일러 종류",
             "error_code": "오류코드",
             "symptom": "난방·온수·전원 중 어떤 부분이 작동하지 않는지",
         }
-        if action.action == "ASK_MORE_INFO":
+        if action.reason == PHOTO_ONLY_REASON:
+            _, previous = latest_customer_and_previous_reply(state["request"].messages)
+            assert previous is not None
+            content = previous.content.rsplit("\n\n", 1)[-1]
+        elif action.action == "ASK_MORE_INFO" and action.reason == UNCLEAR_REASK_REASON:
+            _, previous = latest_customer_and_previous_reply(state["request"].messages)
+            content = f"{UNCLEAR_REPLY_PREFIX} {reask_question(previous)}"
+        elif action.action == "ASK_MORE_INFO":
             if target == "work_category":
-                content = (
-                    "어떤 작업을 원하시는지 알려주실 수 있을까요? "
-                    "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
-                )
+                followup = state.get("workCategoryFollowup")
+                # 최초 질문을 제외한 보완 횟수: 키 없음(-1) → 최초, 0 → 보완 1번째, 1 이상 → 2번째
+                work_followups = state["request"].askCounts.get("work_category", -1)
+                if action.reason == "수리 방문 동의 확인":
+                    content = REPAIR_SUGGESTION
+                elif followup == "SUGGEST_INSPECTION":
+                    content = INSPECTION_SUGGESTION
+                elif followup == "ASK_INSPECTION_REPAIR":
+                    content = INSPECTION_REPAIR_QUESTION
+                elif followup == "ASK_VISIT_PURPOSE":
+                    content = VISIT_PURPOSE_QUESTION
+                elif work_followups < 0:
+                    content = (
+                        REPAIR_QUESTION
+                        if state["request"].business.activeWorkCategories == ["REPAIR"]
+                        else WORK_CATEGORY_QUESTION
+                    )
+                else:
+                    content = WORK_CATEGORY_RETRY_QUESTIONS[
+                        min(work_followups, len(WORK_CATEGORY_RETRY_QUESTIONS) - 1)
+                    ]
             elif target == "symptom":
-                content = (
-                    "어디에서 물이 새는지 등 누수 증상을 알려주실 수 있을까요?"
-                    if state["workCategory"].value == "LEAK"
-                    else "난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?"
+                # 최초 질문을 제외한 횟수이므로 0부터 첫 보완 문구를 사용한다.
+                followup_count = state["request"].askCounts.get("symptom", -1)
+                latest, _ = latest_customer_and_previous_reply(state["request"].messages)
+                change = next(
+                    (c for c in state.get("conflicts", []) if c.fieldKey == "symptom"), None
                 )
+                before, after = (
+                    (
+                        symptom_summary(change.candidates[0].value),
+                        symptom_summary(change.candidates[-1].value),
+                    )
+                    if change
+                    else ("", "")
+                )
+                if change and before != after:
+                    # 바뀐 증상을 'A → B'로 보여 주고 확인받는다.
+                    content = symptom_change_question(before, after)
+                elif followup_count < 0 and latest and heating_complaint(latest.content):
+                    content = HEATING_QUESTION
+                elif followup_count == 0:
+                    content = (
+                        "정확한 고장 원인은 몰라도 괜찮아요. 평소와 달라서 불편했던 점이 있었나요?"
+                    )
+                elif followup_count >= 1:
+                    content = (
+                        "처음 고장이라고 느끼셨을 때 어떤 상황이었나요? "
+                        "기억나는 내용 한 가지만 말씀해주세요."
+                    )
+                else:
+                    content = (
+                        "어디에서 물이 새는지 등 누수 증상을 알려주실 수 있을까요?"
+                        if state["workCategory"].value == "LEAK"
+                        else "난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?"
+                    )
             elif target:
                 content = f"{labels.get(target, target)}을(를) 확인해 주실 수 있을까요?"
             else:
@@ -647,15 +982,33 @@ def build_workflow(
         elif action.action == "REQUEST_IMAGE":
             content = "확인 가능한 제품 라벨이나 오류 표시창 사진을 첨부해 주실 수 있을까요?"
         elif action.action == "CHECK_SCHEDULE":
-            content = "접수된 정보를 바탕으로 방문 가능한 시간을 확인해 주세요."
+            _, previous = latest_customer_and_previous_reply(state["request"].messages)
+            content = (
+                SCHEDULE_REPEAT_REPLY
+                if previous is not None and previous.content.endswith(_SCHEDULE_REPLIES)
+                else SCHEDULE_READY_REPLY
+            )
+        elif action.action == "COMPLETE":
+            content = WORK_ESCALATION_REPLY
         elif action.action == "ESCALATE_TO_OWNER":
             if GAS_LEAK_REASON in state["safety"].reasons:
                 content = (
                     "가스 누출이 의심돼요. 상담 답변이나 방문을 기다리지 말고, "
                     "안전한 곳에서 119 또는 가스 공급업체에 연락해 주세요."
                 )
+            elif action.ruleReason == "LOW_CONFIDENCE" and target == "symptom":
+                content = (
+                    "지금은 증상을 확인하기 어려워 사장님 확인이 필요해요. "
+                    "남겨주신 내용을 바탕으로 상담을 이어가 주세요."
+                )
+            elif action.reason == UNCLEAR_ESCALATION_REASON:
+                content = UNCLEAR_ESCALATION_REPLY
+            elif action.reason in {WORK_UNRESOLVED_REASON, WORK_OWNER_CHECK_REASON}:
+                content = WORK_ESCALATION_REPLY
+            elif action.reason == AUTO_BOOKING_OFF_REASON:
+                content = AUTO_BOOKING_OFF_REPLY
             else:
-                content = "사장님 확인이 필요한 내용입니다. 화면의 상담 연결 절차로 진행해 주세요."
+                content = OWNER_CHECK_REPLY
         elif action.action == "UNSERVICEABLE":
             content = "요청하신 작업은 현재 이 업체에서 제공하지 않아 접수를 진행하기 어렵습니다."
         elif action.action == "ANSWER_SIDE_QUESTION":
@@ -711,8 +1064,27 @@ def build_workflow(
                     ),
                     "UNREADABLE": f"첨부한 사진에서 {target_label}의 일부 정보를 읽지 못했어요.",
                     "FILE_UNREADABLE": "첨부한 사진 파일을 읽지 못했어요.",
+                    "ANALYSIS_FAILED": "사진을 분석하지 못했어요. 글로 계속 상담할 수 있어요.",
                 }[guidance.reason]
-                content += f" {photo_status}"
+                content = f"{photo_status}\n\n{content}"
+            readings = [
+                f"{labels[f.fieldKey]}: {f.value}"
+                for f in state["facts"]
+                if f.source == "PHOTO"
+                and f.fieldKey != "symptom"
+                and f.status == "CONFIRMED"
+                and f.value
+                and f.evidence.photoId in latest_photos
+            ]
+            if not readings and not guidance and latest_photos - set(req.processedPhotoIds):
+                content = f"사진에서 읽은 정보가 없어요. 글로 계속 상담할 수 있어요.\n\n{content}"
+            if readings:
+                # 다음 작업 질문에 대한 동의와 판독 확인을 섞지 않는다.
+                summary = "\n".join(readings)
+                content = (
+                    f"사진에서 읽은 정보가 맞는지 확인해 주세요.\n{summary}\n"
+                    f"다르면 접수에서 수정할 수 있어요.\n\n{content}"
+                )
         return {"stage": "SUMMARY", "reply": Reply(content=content), "interpretations": []}
 
     def validate_result(state: IntakeState) -> dict:
@@ -745,11 +1117,15 @@ def build_workflow(
                 ):
                     raise ValueError("다른 문의의 사진 근거를 반환할 수 없습니다")
         # 단순 참고 항목 미확인으로 사장님 알림·이관을 생성하면 안 된다.
+        used_manual = any(item.kind == "MANUAL" for item in state["interpretations"])
+        if used_manual and (manual_version is None or not manual_version.strip()):
+            raise ValueError("매뉴얼을 사용한 응답에는 실제 매뉴얼 묶음 버전이 필요합니다")
         output = AnalyzeResult(
             requestId=req.requestId,
             inquiryId=req.inquiryId,
             inputVersion=req.inputVersion,
             ruleVersion=rules.version,
+            manualVersion=manual_version if used_manual else None,
             promptVersion=PROMPT_VERSION,
             decidedBy="RULE",
             modelName=getattr(provider, "model", "mock"),
@@ -773,19 +1149,38 @@ def build_workflow(
         validate_schedule_handoff(req, output, rules)
         return {"stage": "SUMMARY", "result": output}
 
+    def tracked(node, stage: AnalysisStage):
+        if on_stage is None:
+            return node
+        if inspect.iscoroutinefunction(node):
+
+            @wraps(node)
+            async def async_node(state: IntakeState) -> dict:
+                on_stage(stage)
+                return await node(state)
+
+            return async_node
+
+        @wraps(node)
+        def sync_node(state: IntakeState) -> dict:
+            on_stage(stage)
+            return node(state)
+
+        return sync_node
+
     graph = StateGraph(IntakeState)
 
     # 1. 노드 등록
-    for name, node in (
-        ("extract_message", aextract_inputs if asynchronous else extract_message),
-        ("merge_facts", merge_facts),
-        ("check_rules", check_rules),
-        ("decide_action", decide_action),
-        ("search_manual", search_manual),
-        ("generate_reply", generate_reply),
-        ("validate_result", validate_result),
+    for name, node, stage in (
+        ("extract_message", aextract_inputs if asynchronous else extract_message, "EXTRACT"),
+        ("merge_facts", merge_facts, "EXTRACT"),
+        ("check_rules", check_rules, "DECIDE"),
+        ("decide_action", decide_action, "DECIDE"),
+        ("search_manual", search_manual, "DECIDE"),
+        ("generate_reply", generate_reply, "SUMMARY"),
+        ("validate_result", validate_result, "SUMMARY"),
     ):
-        graph.add_node(name, node)
+        graph.add_node(name, tracked(node, stage))
 
     # 2. 시작
     graph.add_edge(START, "extract_message")
@@ -794,7 +1189,7 @@ def build_workflow(
     if asynchronous:
         graph.add_edge("extract_message", "merge_facts")
     else:
-        graph.add_node("analyze_image", analyze_image)
+        graph.add_node("analyze_image", tracked(analyze_image, "EXTRACT"))
         graph.add_conditional_edges(
             "extract_message",
             needs_image,

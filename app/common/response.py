@@ -1,4 +1,18 @@
-from pydantic import BaseModel
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+
+AnalysisStage = Literal["EXTRACT", "DECIDE", "SUMMARY"]
+
+
+class AnalysisFailure(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    failedStage: AnalysisStage | None = None
+    promptVersion: str | None = None
+    ruleVersion: str | None = None
+    manualVersion: str | None = None
+    modelName: str | None = None
 
 
 class ApiResponse[T](BaseModel):
@@ -17,3 +31,7 @@ class ApiResponse[T](BaseModel):
 class FieldErrorResponse(BaseModel):
     field: str
     reason: str
+
+
+class AnalysisErrorResponse(ApiResponse[list[FieldErrorResponse]]):
+    failure: AnalysisFailure

@@ -21,6 +21,10 @@ _PAST_OR_REPORT = re.compile(
     r"(?:통화|전화|연락|회신|연결|부탁|요청)한적|전화온|연락온|"
     r"요청하셨|부탁하셨|라고(?:하셨|말|적|써)|예문|문구"
 )
+_CURRENT_WISH = re.compile(
+    r"(?:했(?:었)?|하셨|해주셨|해줬|주셨|주었|받았|드렸)으면"
+    r"(?:좋겠|좋을것같|해요|합니다|해$|요$)"
+)
 _REQUEST = re.compile(
     r"하고싶|받고싶|부탁|요청|원해|원합|원하|바랍|해줘|해주|주세|주시|주실|"
     r"가능(?:할|한|해|합)|할수있|될까요|해도될"
@@ -28,17 +32,56 @@ _REQUEST = re.compile(
 _OWNER_TOPIC = re.compile(r"사장님|담당자|상담원|직원|사람|직접")
 _CONTACT_ACTION = re.compile(r"연결|상담|통화|대화|얘기|이야기|바꿔|바꾸어|전화(?!번호)")
 _CALLBACK_TOPIC = re.compile(r"전화(?!번호)|연락(?!처|번호)|회신|콜백")
+_WORK_UNCERTAINTY = re.compile(r"잘모르|모르겠|판단(?:하기|이)?어려")
+_UNCERTAINTY_TOPIC = re.compile(
+    r"(?P<reference>모델명|모델|제조사|브랜드|제품명|오류코드|에러코드|보일러종류|연식)|"
+    r"(?P<work>작업|점검|수리|교체|누수)"
+)
+_REVIEW_PERSON = re.compile(r"사장님|담당자|기사님|전문가")
+_REVIEW_ACTION = re.compile(r"확인|판단|봐주|봐줘|보아주|살펴|점검")
+_VISIT_ACTION = re.compile(r"방문|와서|와주|와줘|오셔서")
+_VISIT_CANCELLATION = re.compile(r"취소|오지마|오지말|오시지마|오시지말")
 
 
-def _is_request(clause: str, intent: str) -> bool:
+def has_work_uncertainty(message: str) -> bool:
+    """참고정보를 모르는 설명과 작업 판단을 못 하는 설명을 구분한다."""
+    for clause in _CLAUSE_BREAK.split(re.sub(r"\s+", "", message)):
+        for uncertainty in _WORK_UNCERTAINTY.finditer(clause):
+            topics = list(_UNCERTAINTY_TOPIC.finditer(clause[: uncertainty.start()]))
+            # 대상이 생략된 '잘 모르겠어요'는 작업 질문에 대한 답일 수 있다.
+            if not topics or topics[-1].lastgroup == "work":
+                return True
+    return False
+
+
+def _is_request(clause: str, intent: str, *, latest_message: str) -> bool:
     compact = re.sub(r"\s+", "", clause)
-    if _REFUSAL.search(compact) or _PAST_OR_REPORT.search(compact):
+    # '해주셨으면 해요'의 희망 어미만 과거 판정에서 제외한다. 주변의 과거·인용은 유지한다.
+    if _REFUSAL.search(compact) or _PAST_OR_REPORT.search(_CURRENT_WISH.sub("", compact)):
         return False
-    if not _REQUEST.search(compact):
+    if not (_REQUEST.search(compact) or _CURRENT_WISH.search(compact)):
         return False
     if intent == "ASK_OWNER":
-        return bool(_OWNER_TOPIC.search(compact) and _CONTACT_ACTION.search(compact))
+        if _OWNER_TOPIC.search(compact) and _CONTACT_ACTION.search(compact):
+            return True
+        # 방문·수리 요청 자체와 구분한다. 같은 최신 메시지에서 판단을 사람에게 맡길 때만 이관한다.
+        return bool(
+            has_work_uncertainty(latest_message)
+            and not _VISIT_CANCELLATION.search(compact)
+            and (_REVIEW_PERSON.search(compact) or _VISIT_ACTION.search(compact))
+            and _REVIEW_ACTION.search(compact)
+        )
+    if intent == "BOOK":
+        return bool(_VISIT_ACTION.search(compact) and not _VISIT_CANCELLATION.search(compact))
     return intent == "CALLBACK" and bool(_CALLBACK_TOPIC.search(compact))
+
+
+def requests_visit(message: str) -> bool:
+    """방문 희망을 찾되, 거절·과거 설명을 새 방문 요청으로 사용하지 않는다."""
+    return any(
+        _is_request(clause, "BOOK", latest_message=message)
+        for clause in _CLAUSE_BREAK.split(message)
+    )
 
 
 def intent_evidence_matches(
@@ -62,7 +105,7 @@ def intent_evidence_supports(
         return False
     return any(
         (evidence.observedText in clause or clause in evidence.observedText)
-        and _is_request(clause, model_intent)
+        and _is_request(clause, model_intent, latest_message=latest_message)
         for part in _CLAUSE_BREAK.split(latest_message)
         if (clause := part.strip())
     )
@@ -86,9 +129,9 @@ def normalize_customer_intent(
         return model_intent
     # 모델의 근거가 없거나 거절/과거 설명일 때도, 별도의 명시 요청은 놓치지 않는다.
     for clause in _CLAUSE_BREAK.split(latest_message):
-        if _is_request(clause, "ASK_OWNER"):
+        if _is_request(clause, "ASK_OWNER", latest_message=latest_message):
             return "ASK_OWNER"
-        if _is_request(clause, "CALLBACK"):
+        if _is_request(clause, "CALLBACK", latest_message=latest_message):
             return "CALLBACK"
     if model_intent in {"ASK_OWNER", "CALLBACK"}:
         return "ANSWER" if has_observations else "OTHER"

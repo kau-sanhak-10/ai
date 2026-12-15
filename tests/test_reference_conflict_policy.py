@@ -27,7 +27,12 @@ class Provider:
             observations=[
                 RawObservation(
                     fieldKey="manufacturer" if self.observed != "symptom" else "symptom",
-                    value=("경동나비엔" if self.observed != "symptom" else "온수가 안 나와요"),
+                    value=(
+                        "경동나비엔"
+                        if self.observed != "symptom"
+                        # 앞의 '난방이 안 돼요'를 뒤집는 말이어야 증상 충돌이다.
+                        else "난방은 잘 돼요. 온수가 안 나와요"
+                    ),
                     source="CUSTOMER",
                     evidence={"messageId": latest.messageId},
                 ),
@@ -82,7 +87,7 @@ def request(*, field="manufacturer", count=3, category_enabled=True, owner=False
                 {
                     "messageId": 900,
                     "sender": "CUSTOMER",
-                    "content": "경동나비엔 보일러인데 온수가 안 나와요.",
+                    "content": "경동나비엔 보일러인데 온수가 안 나와요. 수리 부탁해요.",
                     "createdAt": "2026-11-02",
                 }
             ],

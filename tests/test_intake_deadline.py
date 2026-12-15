@@ -147,7 +147,7 @@ def test_async_service_analyzes_only_new_photo_and_returns_grounded_facts(monkey
             for photo_id in (56, 57)
         ]
     )
-    req.messages[0].content = "온수가 안 나와요."
+    req.messages[0].content = "수리요. 온수가 안 나와요."
     req.processedPhotoIds = [56]
     with (
         patch("boto3.session.Session", return_value=sdk_session(client)),
@@ -227,6 +227,7 @@ def test_text_and_new_photo_start_before_either_finishes(monkeypatch):
         "gas_report_ongoing",
         "gas_report_with_location",
         "gas_report_with_other_symptom",
+        "gas_report_after_heating",
         "gas_report_after_quoted_code",
         "gas_report_before_question",
         "gas_report_with_other_denial",
@@ -268,6 +269,7 @@ def test_urgent_handoff_never_waits_for_photo(monkeypatch, case):
             "gas_report_ongoing": "가스 냄새가 너무 많이 나고 있어요",
             "gas_report_with_location": "지금 집에서 가스 냄새가 나요",
             "gas_report_with_other_symptom": "온수도 안 나오고 가스 냄새가 나요.",
+            "gas_report_after_heating": "방이 안따뜻해요. 가스 냄새도 나요.",
             "gas_report_after_quoted_code": "보일러에 'E1'이 뜨고 가스 냄새가 나서 어지러워요.",
             "gas_report_before_question": "가스 냄새가 나요, 어떻게 하죠?",
             "gas_report_with_other_denial": "가스 냄새가 나는데 소리는 지금은 안 나요.",
@@ -311,6 +313,7 @@ def test_urgent_handoff_never_waits_for_photo(monkeypatch, case):
     [
         "가스 냄새가 나요?",
         "가스 냄새는 안 나요.",
+        "방이 안따뜻해요. 가스 냄새도 안 나요.",
         "가스 냄새가 나면 어떻게 해요?",
         "어제는 가스 냄새가 났어요.",
         "가스보일러 난방이 안 돼요.",

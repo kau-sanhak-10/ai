@@ -1,21 +1,22 @@
 """DS-04 6장: Spring → FastAPI 내부 문의 분석 엔드포인트."""
 
 import asyncio
-import hmac
 import time
 from functools import partial
 
 from botocore.exceptions import ClientError, ConnectTimeoutError, ReadTimeoutError
-from fastapi import APIRouter, Header
+from fastapi import APIRouter, Header, Request
 from pydantic import ValidationError
 
+from app.api.auth import authenticate_internal_key
 from app.common.errors import BusinessException, ErrorCode
-from app.common.response import ApiResponse
+from app.common.response import AnalysisErrorResponse, ApiResponse
 from app.core.config import get_settings
 from app.intake.audit import record_analysis
 from app.intake.bedrock_provider import BedrockExtractionProvider
 from app.intake.context import PROMPT_VERSION
 from app.intake.contracts import AnalyzeRequest, AnalyzeResult
+from app.intake.diagnostics import AnalysisProgress
 from app.intake.graph import build_workflow
 from app.intake.photo_vision import analyze_photo, validate_s3_photo_url
 from app.intake.providers import validate_photo_url
@@ -24,21 +25,12 @@ from app.intake.rules import load_rules
 router = APIRouter(prefix="/internal/v1", tags=["internal-ai"])
 
 
-def _authenticate(internal_key: str | None) -> None:
-    configured = get_settings().internal_key
-    if configured is None:
-        raise BusinessException(ErrorCode.UNAUTHORIZED)
-    expected = configured.get_secret_value()
-    if (
-        not internal_key
-        or not expected
-        or not hmac.compare_digest(internal_key.encode(), expected.encode())
-    ):
-        raise BusinessException(ErrorCode.UNAUTHORIZED)
-
-
-async def _analyze(payload: AnalyzeRequest) -> AnalyzeResult:
+async def _analyze(
+    payload: AnalyzeRequest, *, progress: AnalysisProgress | None = None
+) -> AnalyzeResult:
     settings = get_settings()
+    if progress is None:
+        progress = AnalysisProgress(manual_version=settings.manual_version)
     if payload.handlerMode != "AI":
         raise BusinessException(ErrorCode.INVALID_INPUT)
     started = time.perf_counter()
@@ -46,9 +38,11 @@ async def _analyze(payload: AnalyzeRequest) -> AnalyzeResult:
     rules = None
     status = "OK"
     error_type = None
+    manual_version = settings.manual_version
     try:
         try:
             rules = load_rules()
+            progress.rule_version = rules.version
         except RuntimeError as exc:
             raise BusinessException(ErrorCode.AI_RULES_UNAVAILABLE) from exc
         if not settings.bedrock_model_id or not settings.bedrock_model_id.strip():
@@ -60,10 +54,18 @@ async def _analyze(payload: AnalyzeRequest) -> AnalyzeResult:
             if settings.photo_s3_bucket
             else None,
         )
-        graph = build_workflow(provider, rules, asynchronous=True)
+        progress.provider = provider
+        graph = build_workflow(
+            provider,
+            rules,
+            asynchronous=True,
+            on_stage=progress.enter_stage,
+            manual_version=settings.manual_version,
+        )
         state = await graph.ainvoke({"request": payload, "observations": []})
         result: AnalyzeResult = state["result"]
         result.usage.latencyMs = int((time.perf_counter() - started) * 1000)
+        manual_version = result.manualVersion
         return result
     except TimeoutError as exc:
         status, error_type = "AI_MODEL_TIMEOUT", type(exc).__name__
@@ -101,6 +103,8 @@ async def _analyze(payload: AnalyzeRequest) -> AnalyzeResult:
             modelName=settings.bedrock_model_id,
             promptVersion=PROMPT_VERSION,
             ruleVersion=rules.version if rules else None,
+            manualVersion=manual_version,
+            failedStage=progress.stage if status != "OK" else None,
             latencyMs=int((time.perf_counter() - started) * 1000),
             inputTokens=getattr(provider, "input_tokens", 0),
             outputTokens=getattr(provider, "output_tokens", 0),
@@ -111,13 +115,21 @@ async def _analyze(payload: AnalyzeRequest) -> AnalyzeResult:
         )
 
 
-@router.post("/inquiries/analyze", response_model=ApiResponse[AnalyzeResult])
+@router.post(
+    "/inquiries/analyze",
+    response_model=ApiResponse[AnalyzeResult],
+    responses={status: {"model": AnalysisErrorResponse} for status in (400, 401, 502, 503, 504)},
+)
 async def analyze_inquiry(
     body: AnalyzeRequest,
+    request: Request,
     x_internal_key: str | None = Header(default=None, alias="X-Internal-Key"),
 ) -> ApiResponse[AnalyzeResult]:
     # JSON 본문·사진 원본·비밀키는 로그에 남기지 않는다.
-    _authenticate(x_internal_key)
+    settings = get_settings()
+    progress = AnalysisProgress(manual_version=settings.manual_version)
+    request.state.analysis_progress = progress
+    authenticate_internal_key(x_internal_key)
     try:
         settings = get_settings()
         processed = set(body.processedPhotoIds)
@@ -131,7 +143,7 @@ async def analyze_inquiry(
         raise BusinessException(ErrorCode.INVALID_INPUT) from exc
     try:
         async with asyncio.timeout(settings.intake_timeout_seconds):
-            result = await _analyze(body)
+            result = await _analyze(body, progress=progress)
     except TimeoutError as exc:
         raise BusinessException(ErrorCode.AI_MODEL_TIMEOUT) from exc
     return ApiResponse[AnalyzeResult].ok(result)

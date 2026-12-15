@@ -9,6 +9,7 @@ dependencies = [
     "boto3>=1.43.126",
     "fastapi>=0.142.2",
     "google-genai>=2.32.0",
+    "httpx>=0.28.1",
     "langgraph>=1.2.14",
     "openai>=3.36.1",
     "pillow>=13.0.0",
@@ -18,7 +19,6 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "httpx>=0.28.1",
     "pytest>=9.1.1",
     "ruff>=0.16.10",
 ]

@@ -43,6 +43,33 @@ fi
 # 2. 새 이미지 받기
 aws ecr get-login-password --region "$REGION" \
   | docker login --username AWS --password-stdin "${IMAGE%%/*}"
+
+# 새 레이어를 풀 공간이 필요하므로 pull 전에 Dev의 이전 배포본만 정리한다.
+# 사용 중(중지된 컨테이너 포함)이 아닌 최신 1개도 복구용으로 보관한다.
+cleanup_dev_images() {
+  local repo=${IMAGE%:*} images row ref used kept=0
+  [[ $ENV_NAME == dev && $repo == */ilro-ai && ${IMAGE##*:} =~ ^dev-[0-9a-f]{40}$ ]] || return 0
+  images=$(docker image ls --filter "reference=$repo:dev-*" \
+    --format '{{.CreatedAt}} {{.Repository}}:{{.Tag}}' | LC_ALL=C sort -r) || return 1
+  while IFS= read -r row; do
+    ref=${row##* }
+    [[ ${ref%:*} == "$repo" && ${ref##*:} =~ ^dev-[0-9a-f]{40}$ && $ref != "$IMAGE" ]] || continue
+    used=$(docker ps -aq --filter "ancestor=$ref") || return 1
+    [[ -z $used ]] || continue
+    if (( ! kept )); then
+      kept=1
+      continue
+    fi
+    docker image rm --no-prune "$ref" >/dev/null
+    echo "이전 Dev 이미지 정리 완료: ${ref##*:}"
+  done <<< "$images"
+}
+if [[ $ENV_NAME == dev ]]; then
+  docker_root=$(docker info --format '{{.DockerRootDir}}')
+  df -Pm "$docker_root"
+  cleanup_dev_images
+  df -Pm "$docker_root"
+fi
 docker pull "$IMAGE"
 
 # 3. 롤백 준비: 지금 떠 있는 이미지와 그 설정 (처음 배포면 둘 다 없음)
@@ -53,8 +80,19 @@ if [ -n "$PREV_IMAGE" ] && [ ! -f "$ENV_FILE" ]; then
   echo "이전 설정 파일이 없어 떠 있는 $NAME 컨테이너에서 복구함"
 fi
 DEPLOYED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+# 롤백할 때 쓸 이전 배포 시각 (롤백된 컨테이너에 실패한 배포의 시각이 들어가지 않게)
+PREV_DEPLOYED_AT=""
+if [ -n "$PREV_IMAGE" ]; then
+  PREV_DEPLOYED_AT=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$NAME" \
+    | sed -n 's/^DEPLOYED_AT=//p')
+  # 수동으로 띄운 컨테이너라 배포 시각이 없으면 컨테이너 생성 시각으로 대신함 (지금 시각은 X)
+  if [ -z "$PREV_DEPLOYED_AT" ]; then
+    PREV_DEPLOYED_AT=$(date -u -d "$(docker inspect --format '{{.Created}}' "$NAME")" +%Y-%m-%dT%H:%M:%SZ)
+    echo "이전 컨테이너에 DEPLOYED_AT 없음: 생성 시각 $PREV_DEPLOYED_AT 사용"
+  fi
+fi
 
-# $1 이미지, $2 env 파일
+# $1 이미지, $2 env 파일, $3 배포 시각 (DEPLOYED_AT·RULES_DEPLOYED_AT)
 start() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   # 로그는 서버 디스크에 (파일 10MB × 3개까지만 보관)
@@ -62,7 +100,7 @@ start() {
     --memory "$MEMORY" \
     -v "$MODELS_DIR:/models:ro" \
     --log-opt max-size=10m --log-opt max-file=3 \
-    -e DEPLOYED_AT="$DEPLOYED_AT" \
+    -e DEPLOYED_AT="$3" -e RULES_DEPLOYED_AT="$3" \
     --env-file "$2" "$1" >/dev/null
 }
 
@@ -78,11 +116,13 @@ healthy() {
 
 # 4. 교체 → health 확인
 echo "배포: $NAME ← $IMAGE (이전: ${PREV_IMAGE:-없음})"
-if start "$IMAGE" "$NEW_FILE" && healthy; then
+if start "$IMAGE" "$NEW_FILE" "$DEPLOYED_AT" && healthy; then
   mv "$NEW_FILE" "$ENV_FILE"  # 성공했을 때만 새 설정을 "지금 설정"으로
   echo "성공: $NAME 정상"
-  # 안 쓰는 이미지 중 7일 지난 것 정리 (디스크 30GB)
-  docker image prune -af --filter "until=168h" >/dev/null || true
+  # 운영 배포의 기존 정책은 유지한다. Dev는 위에서 해당 저장소의 태그만 정리한다.
+  if [[ $ENV_NAME == prod ]]; then
+    docker image prune -af --filter "until=168h" >/dev/null || true
+  fi
   exit 0
 fi
 
@@ -94,7 +134,7 @@ if [ -z "$PREV_IMAGE" ]; then
   echo "이전 컨테이너 없음(첫 배포): 롤백하지 않고 실패로 끝냄. 서버 확인 필요" >&2
   exit 1
 fi
-if start "$PREV_IMAGE" "$ENV_FILE" && healthy; then
+if start "$PREV_IMAGE" "$ENV_FILE" "$PREV_DEPLOYED_AT" && healthy; then
   echo "롤백 성공: $NAME ← $PREV_IMAGE" >&2
 else
   echo "롤백 실패: 서버 확인 필요" >&2

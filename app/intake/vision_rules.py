@@ -38,7 +38,7 @@ EVIDENCE = {
     "controller_logo": "CONTROLLER_LOGO",
 }
 MODEL_LABEL = re.compile(
-    r"(?:모델\s*명(?:\s*및\s*기[종증])?|MODEL(?:\s*NO\.?)?|형식)\s*[:：]?\s*", re.I
+    r"(?:모\s*델\s*명(?:\s*및\s*기[종증])?|MODEL(?:\s*NO\.?)?|형식)\s*[:：]?\s*", re.I
 )
 SERIAL_LABEL = re.compile(r"(?:제조\s*번호|일련\s*번호|S\s*/\s*N|SERIAL|LOT)\s*[:：]?", re.I)
 ERROR = re.compile(
