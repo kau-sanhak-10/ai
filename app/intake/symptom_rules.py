@@ -19,6 +19,15 @@ _ROOM_TEMPERATURE = re.compile(
     r"(?:전혀|계속|자꾸|갑자기|아예|잘|가끔|너무|거의|완전히|제대로|정상적으로)*"
     r"(?:안따뜻(?:해|하)|따뜻(?:해지|하)지않)"
 )
+# 12/16 QA: 너무 더운 것도 고장 증상이다. '방이 너무 더워요'를 증상으로 받지 않아
+# 증상만 되묻다가 작업 유형도 묻지 않고 사장님 확인으로 넘어갔다.
+_OVERHEAT = re.compile(
+    r"(?:방|실내|집안?|거실|방바닥|바닥|난방|온수|물|온도|보일러)"
+    r"(?:이|가|은|는|도|만|쪽|상태|에서|의)*"
+    r"(?:전혀|계속|자꾸|갑자기|아예|너무|좀|조금|많이|엄청|완전히|제대로)*"
+    r"(?:(?:더워|덥|뜨거워|뜨겁|과열)(?!하?지(?:않|도않)|진않)|"
+    r"안(?:내려|꺼)|(?:내려가|꺼지)지않|조절(?:이|가)?(?:잘)?안)"
+)
 # 화면 미표시는 관찰 가능한 증상이지만 전원 고장으로 단정하지 않는다.
 # 켜지-/꺼지-의 활용형까지 읽어 뒤의 부정·불확실성 표현을 검사한다.
 _DISPLAY_STATE = re.compile(
@@ -116,7 +125,7 @@ def is_specific_symptom(value: str) -> bool:
         not _UNASSERTED_STATE.match(clause[match.end() :])
         for clause in re.split(r"[.!?。！？,，;；\n]+", compact)
         if clause
-        for pattern in (_TARGET_STATE, _ROOM_TEMPERATURE, _DISPLAY_STATE, _OBSERVABLE)
+        for pattern in (_TARGET_STATE, _ROOM_TEMPERATURE, _OVERHEAT, _DISPLAY_STATE, _OBSERVABLE)
         for match in pattern.finditer(clause)
     )
 
