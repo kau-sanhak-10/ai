@@ -141,6 +141,12 @@ def is_short_yes_or_no(text: str) -> bool:
     return bool(re.fullmatch(r"(?:ㅇㅇ+|ㅇㅋ+)[.!~]*", text) or _SHORT_REFUSAL.fullmatch(text))
 
 
+def is_agreement(text: str) -> bool:
+    """'네·맞아요·ㅇㅇ'처럼 짧게 동의했는지 본다('네?'는 되묻는 말)."""
+    compact = re.sub(r"\s+", "", text)
+    return _accepts(compact) or bool(re.fullmatch(r"(?:ㅇㅇ+|ㅇㅋ+)[.!~]*", compact))
+
+
 def _accepts(text: str) -> bool:
     # '네?'는 되묻는 말이므로 동의로 보지 않는다.
     return bool(_AGREEMENT.fullmatch(text)) and not re.search(r"[?？]$", text)

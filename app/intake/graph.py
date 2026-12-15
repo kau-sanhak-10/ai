@@ -45,10 +45,13 @@ from app.intake.providers import AsyncExtractionProvider, ExtractionProvider
 from app.intake.rules import IntakeRules
 from app.intake.symptom_rules import (
     GAS_LEAK_REASON,
+    asked_symptom_change,
     heating_complaint,
     is_specific_symptom,
     merge_symptoms,
     reports_possible_gas_leak,
+    symptom_change_question,
+    symptom_summary,
     symptoms_contradict,
 )
 from app.intake.unclear_rules import (
@@ -70,6 +73,7 @@ from app.intake.work_category_rules import (
     WorkCategoryFollowup,
     inspection_repair_followup,
     inspection_suggestion_followup,
+    is_agreement,
     is_inspection_suggestion,
     normalize_work_category,
     visit_purpose_followup,
@@ -583,6 +587,31 @@ def build_workflow(
                             evidence=unreadable.evidence,
                         )
                     )
+        # 12/15: 덕구가 '증상: A → B'로 확인한 뒤 고객이 '네'라고 하면 B로 확정한다.
+        latest, previous = latest_customer_and_previous_reply(state["request"].messages)
+        changed = (
+            asked_symptom_change(previous.content)
+            if previous is not None and previous.sender == "AI"
+            else None
+        )
+        symptom_before = originals.get("symptom")
+        if (
+            changed
+            and latest is not None
+            and is_agreement(latest.content)
+            and not (symptom_before and symptom_before.source == "OWNER")
+        ):
+            conflicts = [c for c in conflicts if c.fieldKey != "symptom"]
+            facts = [f for f in facts if f.fieldKey != "symptom"]
+            facts.append(
+                Fact(
+                    fieldKey="symptom",
+                    value=changed,
+                    source="CUSTOMER",
+                    status="CONFIRMED",
+                    evidence=Evidence(messageId=latest.messageId),
+                )
+            )
         return {"stage": "EXTRACT", "facts": facts, "conflicts": conflicts}
 
     def check_rules(state: IntakeState) -> dict:
@@ -915,7 +944,21 @@ def build_workflow(
                 # 최초 질문을 제외한 횟수이므로 0부터 첫 보완 문구를 사용한다.
                 followup_count = state["request"].askCounts.get("symptom", -1)
                 latest, _ = latest_customer_and_previous_reply(state["request"].messages)
-                if followup_count < 0 and latest and heating_complaint(latest.content):
+                change = next(
+                    (c for c in state.get("conflicts", []) if c.fieldKey == "symptom"), None
+                )
+                before, after = (
+                    (
+                        symptom_summary(change.candidates[0].value),
+                        symptom_summary(change.candidates[-1].value),
+                    )
+                    if change
+                    else ("", "")
+                )
+                if change and before != after:
+                    # 바뀐 증상을 'A → B'로 보여 주고 확인받는다.
+                    content = symptom_change_question(before, after)
+                elif followup_count < 0 and latest and heating_complaint(latest.content):
                     content = HEATING_QUESTION
                 elif followup_count == 0:
                     content = (
