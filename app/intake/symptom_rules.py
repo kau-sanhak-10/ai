@@ -119,3 +119,114 @@ def is_specific_symptom(value: str) -> bool:
         for pattern in (_TARGET_STATE, _ROOM_TEMPERATURE, _DISPLAY_STATE, _OBSERVABLE)
         for match in pattern.finditer(clause)
     )
+
+
+# 12/15: 대화에서 여러 증상을 말하면 하나로 합친다. 예) '난방이 안 돼요' + '온수가 안 나와요'
+# → '난방 및 온수 안 됨'. 고장 부위(주제)만 뽑고, 그 밖의 설명은 고객 문장 그대로 남긴다.
+_TOPIC_ORDER = ("난방", "온수", "전원")
+_DEGREE = r"(?:전혀|계속|자꾸|갑자기|아예|잘|제대로|정상적으로|거의|완전히)*"
+_PARTICLE = r"(?:이|가|은|는|도|만|쪽|상태|에서|의)*"
+_TOPIC_FAIL = {
+    "난방": re.compile(
+        r"(?:난방|방바닥|바닥|실내|방)"
+        + _PARTICLE
+        + _DEGREE
+        + r"(?:안(?:돼|되|된|됩|됨|따뜻|들어)|(?:따뜻해지|따뜻하|작동하|들어오)지않|"
+        r"차갑|차가워|미지근|불량|불작동|먹통)"
+    ),
+    "온수": re.compile(
+        r"(?:온수|따뜻한물|뜨거운물|더운물)"
+        + _PARTICLE
+        + _DEGREE
+        + r"(?:안(?:나[오와옴옵온]|돼|되|된|됩|됨|뜨거)|(?:나오|작동하)지않|"
+        r"차갑|차가워|미지근|불량|불작동|먹통)"
+    ),
+    "전원": re.compile(
+        r"(?:전원|화면|표시창|보일러)" + _PARTICLE + r"(?:전혀|아예|갑자기)*"
+        r"(?:안(?:켜|들어)|(?:켜지|들어오)지않)"
+    ),
+}
+# '온수는 나오고 난방이 안 돼요'처럼 앞서 말한 고장이 정상이라고 하면 합치지 않는다.
+_WORKS_TAIL = r"(?:은|는|도)(?:잘|제대로|정상적으로)?"
+_TOPIC_WORKS = {
+    "난방": re.compile(r"(?:난방|방바닥|바닥|방)" + _WORKS_TAIL + r"(?:돼|되|됩|따뜻)"),
+    "온수": re.compile(
+        r"(?:온수|따뜻한물|뜨거운물|더운물)" + _WORKS_TAIL + r"(?:나[오와옵옴]|돼|되|됩)"
+    ),
+    "전원": re.compile(r"(?:전원|화면|표시창|보일러)" + _WORKS_TAIL + r"(?:켜[져지]|들어와)"),
+}
+# 이미 합친 값('난방 및 온수 안 됨', '난방, 온수 및 전원 안 됨')을 다시 읽는다.
+_MERGED = re.compile(r"((?:난방|온수|전원)(?:(?:,|및)(?:난방|온수|전원))*)안됨")
+
+
+def _compact(value: str) -> str:
+    return re.sub(r"\s+", "", value).rstrip(".!?。！？")
+
+
+def _topics(value: str) -> tuple[list[str], bool]:
+    """(고장 주제 목록, 주제 밖 증상이 남았는지)"""
+    compact = _compact(value)
+    if merged := _MERGED.fullmatch(compact):
+        found = re.findall(r"난방|온수|전원", merged.group(1))
+        return list(dict.fromkeys(found)), False
+    hits: list[tuple[int, str]] = []
+    rest = compact
+    for topic, pattern in _TOPIC_FAIL.items():
+        for match in pattern.finditer(compact):
+            if not _UNASSERTED_STATE.match(compact[match.end() :]):
+                hits.append((match.start(), topic))
+        rest = pattern.sub(" ", rest)
+    ordered = list(dict.fromkeys(topic for _, topic in sorted(hits)))
+    return ordered, bool(ordered) and is_specific_symptom(rest)
+
+
+def symptoms_contradict(values: list[str]) -> bool:
+    """뒤에 말한 내용이 앞서 말한 고장을 '된다'고 바로잡으면 True."""
+    failing: set[str] = set()
+    for value in values:
+        compact = _compact(value)
+        if any(_TOPIC_WORKS[t].search(compact) for t in failing):
+            return True
+        failing.update(_topics(value)[0])
+    return False
+
+
+def merge_symptoms(values: list[str]) -> str:
+    """여러 증상 값을 하나로. 주제가 둘 이상이면 'A 및 B 안 됨', 아니면 고객 문장을 이어 붙인다."""
+    topics: list[str] = []
+    others: list[str] = []
+    expanded: list[str] = []
+    for value in values:
+        head, comma, tail = (value or "").partition(",")
+        if comma and _MERGED.fullmatch(_compact(head)):
+            expanded += [head, *[t for t in tail.split(",") if t.strip()]]
+        else:
+            expanded.append(value)
+    values = expanded
+    for value in values:
+        if not value or not value.strip():
+            continue
+        found, has_rest = _topics(value)
+        if found and not has_rest:
+            topics.extend(t for t in found if t not in topics)
+        else:
+            others.append(value.strip())
+    kept: list[str] = []
+    for value in others:
+        key = _compact(value)
+        if not any(key == _compact(k) for k in kept):
+            kept.append(value)
+    if len(topics) >= 2:
+        names = [t for t in _TOPIC_ORDER if t in topics]
+        head = (
+            " 및 ".join(names) if len(names) == 2 else ", ".join(names[:-1]) + " 및 " + names[-1]
+        ) + " 안 됨"
+        return ", ".join([head, *kept])
+    plain = [v.strip() for v in values if v and v.strip()]
+    if not kept:
+        # 주제 하나뿐이면 가장 최근 고객 표현을 그대로 둔다.
+        return plain[-1] if plain else ""
+    if topics:
+        topic_values = [v for v in plain if v not in others]
+        kept = [topic_values[-1], *kept] if topic_values else kept
+    return ", ".join(kept)

@@ -117,9 +117,12 @@ def test_fastapi_booking_handoff_uses_real_graph(monkeypatch, case, expected):
     elif case == "required_conflict":
         req.fields[0].value = "온수가 안 나와요"
         req.fields[0].messageId = 899
+        req.messages[-1].content = "수리요, 온수는 잘 나와요. 난방이 안 돼요"
         output.values = [
             ExtractedValue(
-                fieldKey="symptom", value="난방이 안 돼요", observedText="난방이 안 돼요"
+                fieldKey="symptom",
+                value="온수는 잘 나와요. 난방이 안 돼요",
+                observedText="온수는 잘 나와요. 난방이 안 돼요",
             )
         ]
     elif case == "category_unknown":

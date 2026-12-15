@@ -47,7 +47,9 @@ from app.intake.symptom_rules import (
     GAS_LEAK_REASON,
     heating_complaint,
     is_specific_symptom,
+    merge_symptoms,
     reports_possible_gas_leak,
+    symptoms_contradict,
 )
 from app.intake.unclear_rules import (
     UNCLEAR_ESCALATION_REPLY,
@@ -502,7 +504,26 @@ def build_workflow(
                 and len(unique) > 1
                 and all(v.source == "CUSTOMER" and heating_complaint(v.value) for v in candidates)
             )
-            if len(unique) > 1 and not heating_update:
+            # 12/15: 다른 증상을 더 말하면 충돌이 아니라 증상 추가다('난방 및 온수 안 됨').
+            # 앞서 말한 고장이 정상이라고 바로잡는 말이 섞이면 지금처럼 다시 확인한다.
+            symptom_added = (
+                field_key == "symptom"
+                and len(unique) > 1
+                and not heating_update
+                and not (existing and existing.source == "OWNER")
+                and all(v.source == "CUSTOMER" for v in candidates)
+                and not symptoms_contradict([v.value for v in candidates])
+                and not (
+                    latest_customer is not None
+                    and (
+                        is_explicit_correction(latest_customer.content)
+                        or symptoms_contradict(
+                            [*(v.value for v in candidates), latest_customer.content]
+                        )
+                    )
+                )
+            )
+            if len(unique) > 1 and not heating_update and not symptom_added:
                 conflicts.append(Conflict(fieldKey=field_key, candidates=candidates))
                 # 10/26: 참고정보 충돌로 질문 한도에 도달한 경우만 미확인 제안.
                 # OWNER 출처는 AI가 변경할 수 없고, 필수정보 충돌은 계속 차단한다.
@@ -527,14 +548,19 @@ def build_workflow(
             if existing and existing.source == "OWNER":
                 # 사장님 수정값은 어떤 AI 출력으로도 덮어쓰지 않는다.
                 continue
-            if existing_confirmed and not heating_update:
+            if existing_confirmed and not heating_update and not symptom_added:
                 continue
             if confirmed:
                 item = confirmed[-1]
+                value = item.value
+                if field_key == "symptom" and not heating_update:
+                    value = merge_symptoms([v.value for v in candidates])
+                    if existing_confirmed and existing and value == existing.value:
+                        continue
                 facts.append(
                     Fact(
                         fieldKey=field_key,
-                        value=item.value,
+                        value=value,
                         source=item.source,
                         status="CONFIRMED",
                         evidence=item.evidence,
