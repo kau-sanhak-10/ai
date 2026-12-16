@@ -74,7 +74,9 @@ from app.intake.service_scope_rules import (
 )
 from app.intake.symptom_rules import (
     GAS_LEAK_REASON,
+    GREETING,
     asked_symptom_change,
+    heating_answer,
     heating_complaint,
     is_specific_symptom,
     merge_symptoms,
@@ -113,6 +115,7 @@ from app.intake.work_category_rules import (
 
 UNCLEAR_REASK_REASON = "고객 답변을 이해하지 못해 앞 질문을 쉽게 다시 물음"
 PHOTO_ONLY_REASON = "사진만 보낸 경우 앞 질문 유지"
+GREETING_REASON = "첫 인사에 답하고 증상 안내"
 HEATING_QUESTION = "방이 따뜻해지지 않는군요. 난방만 안 되나요, 아니면 온수도 안 나오나요?"
 UNCLEAR_ESCALATION_REASON = "고객 답변을 두 번 연속 이해하지 못함"
 WORK_UNRESOLVED_REASON = "작업 유형을 끝내 확인할 수 없음"
@@ -368,10 +371,20 @@ def build_workflow(
         else:
             category = normalize_work_category(raw.workCategory, messages)
         observations = boiler_service_observations(
-            raw.observations, state["request"].messages, domain_messages
+          raw.observations, state["request"].messages, domain_messages
         )
-        if heating_complaint(latest.content) or pipe_noise_target(latest.content):
-            # 명시적인 난방 불편·배관 소음은 모델이 생략해도 고객 원문을 유지한다.
+        symptom = GREETING.sub("", latest.content.strip())
+        _, previous = latest_customer_and_previous_reply(messages)
+        if not heating_complaint(symptom) and pipe_noise_target(symptom) is None:
+            symptom = (
+                heating_answer(symptom)
+                if previous
+                and previous.sender == "AI"
+                and previous.content.endswith(HEATING_QUESTION)
+                else None
+            )
+        if symptom:
+            # 모델이 생략하거나 다른 말로 요약해도 고객이 직접 쓴 난방 증상을 유지한다.
             observations = [
                 item
                 for item in observations
@@ -380,7 +393,7 @@ def build_workflow(
             observations.append(
                 RawObservation(
                     fieldKey="symptom",
-                    value=latest.content.strip(),
+                    value=symptom,
                     observedText=latest.content,
                     source="CUSTOMER",
                     evidence=Evidence(messageId=latest.messageId),
@@ -925,7 +938,21 @@ def build_workflow(
             )
         if target is not None:
             count = req.askCounts.get(target, -1)
-            if count >= rules.followupLimit:
+            # 첫 인사는 증상 보완 횟수에 포함하지 않는다.
+            if (
+                target == "symptom"
+                and count < 0
+                and not req.photos
+                and (customers := [m for m in req.messages if m.sender == "CUSTOMER"])
+                and all(GREETING.fullmatch(m.content.strip()) for m in customers)
+            ):
+                action = NextAction(
+                    action="ASK_MORE_INFO",
+                    ruleReason="MISSING_FIELD",
+                    targetFieldKeys=[],
+                    reason=GREETING_REASON,
+                )
+            elif count >= rules.followupLimit:
                 action = NextAction(
                     action="ESCALATE_TO_OWNER",
                     ruleReason="LOW_CONFIDENCE",
@@ -1144,6 +1171,8 @@ def build_workflow(
         elif action.action == "ASK_MORE_INFO" and action.reason == OFF_TOPIC_REASON:
             _, previous = latest_customer_and_previous_reply(state["request"].messages)
             content = f"{OFF_TOPIC_REPLY}\n\n{redirect_question(previous)}"
+        elif action.reason == GREETING_REASON:
+            content = "안녕하세요! 보일러를 쓰시면서 어떤 점이 불편하셨어요?"
         elif action.reason == PHOTO_ONLY_REASON:
             _, previous = latest_customer_and_previous_reply(state["request"].messages)
             assert previous is not None
@@ -1351,8 +1380,8 @@ def build_workflow(
                 # 다음 작업 질문에 대한 동의와 판독 확인을 섞지 않는다.
                 summary = "\n".join(readings)
                 content = (
-                    f"사진에서 읽은 정보가 맞는지 확인해 주세요.\n{summary}\n"
-                    f"다르면 접수에서 수정할 수 있어요.\n\n{content}"
+                    f"사진에서 이렇게 읽었어요.\n{summary}\n"
+                    f"잘못 읽은 부분은 접수 화면에서 수정할 수 있어요.\n\n{content}"
                 )
         return {
             "stage": "SUMMARY",
