@@ -5,6 +5,7 @@ import pytest
 from app.intake.contracts import Photo
 from app.intake.graph import (
     AUTO_BOOKING_OFF_REPLY,
+    OWNER_INTAKE_GUIDANCE,
     SCHEDULE_READY_REPLY,
     SCHEDULE_REPEAT_REPLY,
     WORK_ESCALATION_REPLY,
@@ -139,7 +140,7 @@ def test_accepted_inspection_with_auto_booking_off_explains_schedule_handoff():
     )
     result = run(req, FakeProvider(work_category=None))
     assert result.nextAction.action == "ESCALATE_TO_OWNER"
-    assert result.reply.content == AUTO_BOOKING_OFF_REPLY
+    assert result.reply.content == f"{AUTO_BOOKING_OFF_REPLY}\n\n{OWNER_INTAKE_GUIDANCE}"
 
 
 def test_accepted_inspection_stays_on_later_turns():
@@ -302,7 +303,7 @@ def test_no_automatic_booking_without_inspection_gets_owner_check(previous):
     )
     result = run(req, FakeProvider(work_category=None))
     assert result.nextAction.action == "COMPLETE"
-    assert result.reply.content == WORK_ESCALATION_REPLY
+    assert result.reply.content == f"{WORK_ESCALATION_REPLY}\n\n{OWNER_INTAKE_GUIDANCE}"
     assert result.reply.content != INSPECTION_SUGGESTION
 
 

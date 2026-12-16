@@ -9,6 +9,7 @@ from app.intake.contracts import ExistingField, PhotoGuidance, Understanding
 from app.intake.graph import (
     AUTO_BOOKING_OFF_REPLY,
     OWNER_CHECK_REPLY,
+    OWNER_INTAKE_GUIDANCE,
     WORK_ESCALATION_REPLY,
     build_workflow,
 )
@@ -151,22 +152,28 @@ def test_non_symptom_handoffs_explain_what_happens_next(reason):
     assert (
         result.reply.content
         == {
-            "auto_booking_off": AUTO_BOOKING_OFF_REPLY,
+            "auto_booking_off": f"{AUTO_BOOKING_OFF_REPLY}\n\n{OWNER_INTAKE_GUIDANCE}",
             "work_category": WORK_ESCALATION_REPLY,
             "manufacturer": OWNER_CHECK_REPLY,
         }[reason]
     )
 
 
+@pytest.mark.parametrize("automatic", [False, True])
 @pytest.mark.parametrize("safety", [False, True])
-def test_safety_or_direct_request_keeps_priority_over_symptom_handoff(safety):
+def test_safety_or_direct_request_keeps_priority_over_symptom_handoff(safety, automatic):
     req = payload(ask_counts={"symptom": 2})
+    req.business.autoBookingEnabled = automatic
     if not safety:
         req.messages[0].content = "사장님과 직접 이야기하고 싶어요"
     result = run(req, FakeProvider(safety=safety))
     assert result.nextAction.action == "ESCALATE_TO_OWNER"
     assert result.nextAction.ruleReason == ("SAFETY" if safety else "DONE")
-    assert result.reply.content == OWNER_CHECK_REPLY
+    assert (OWNER_INTAKE_GUIDANCE in result.reply.content) == (not automatic and not safety)
+    expected = OWNER_CHECK_REPLY
+    if not automatic and not safety:
+        expected += f"\n\n{OWNER_INTAKE_GUIDANCE}"
+    assert result.reply.content == expected
 
 
 @pytest.mark.parametrize("field", ["symptom", "work_category"])

@@ -127,6 +127,10 @@ WORK_ESCALATION_REPLY = (
 AUTO_BOOKING_OFF_REPLY = (
     "접수 내용을 사장님께 전달했어요. 방문 일정은 사장님이 확인 후 안내해 드려요."
 )
+OWNER_INTAKE_GUIDANCE = (
+    "오른쪽 상단의 ‘접수’를 눌러 방문정보를 입력하고 예약 접수를 마무리해 주세요. "
+    "사장님이 내용을 확인한 뒤 연락드릴 거예요."
+)
 SCHEDULE_READY_REPLY = (
     "접수에 필요한 내용은 다 받았어요. 방문정보 입력 화면으로 넘어갈게요. "
     "연락처와 주소를 남기시면 비어 있는 방문 시간을 고를 수 있어요."
@@ -1119,6 +1123,11 @@ def build_workflow(
     def with_context_reply(state: IntakeState, content: str) -> str:
         if state["nextAction"].ruleReason == "SAFETY" or state.get("unsupportedService"):
             return content
+        if not state["request"].business.autoBookingEnabled and state["nextAction"].action in {
+            "COMPLETE",
+            "ESCALATE_TO_OWNER",
+        }:
+            content = f"{content}\n\n{OWNER_INTAKE_GUIDANCE}"
         if state.get("mixedService"):
             content = f"{UNSUPPORTED_SERVICE_REPLY}\n\n{content}"
         if not state.get("costQuestion"):
