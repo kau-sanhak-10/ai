@@ -49,18 +49,18 @@ from app.intake.cost_rules import (
     without_cost_questions,
 )
 from app.intake.intent_rules import intent_evidence_supports, normalize_customer_intent
-from app.intake.off_topic_rules import (
-    OFF_TOPIC_REASON,
-    OFF_TOPIC_REPLY,
-    is_off_topic,
-    redirect_question,
-)
 from app.intake.manual_guide import (
     ASK_OWNER,
     Guide,
     error_code_guide,
     symptom_guide,
     without_sent,
+)
+from app.intake.off_topic_rules import (
+    OFF_TOPIC_REASON,
+    OFF_TOPIC_REPLY,
+    is_off_topic,
+    redirect_question,
 )
 from app.intake.providers import AsyncExtractionProvider, ExtractionProvider
 from app.intake.rules import IntakeRules
