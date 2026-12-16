@@ -362,38 +362,38 @@ def build_workflow(
         cost_question = is_cost_question(latest.content)
         unsupported = is_unsupported_service(state["request"], raw)
         domain_messages = boiler_service_messages(
-           state["request"].messages, latest.messageId if unsupported else None
+            state["request"].messages, latest.messageId if unsupported else None
         )
-       messages = without_cost_questions(domain_messages)
-       request_messages = state["request"].messages
-       _, previous = latest_customer_and_previous_reply(request_messages)
-       help_reply = None
-       if (
-           not unsupported
-           and not cost_question
-           and (len(request_messages) == 1 or request_messages[-2].sender == "AI")
-           and latest == request_messages[-1]
-           and not pending_photos(state)
-           and not state["request"].safetyFlag
-           and not gas_report
-           and intent not in {"ASK_OWNER", "CALLBACK"}
-       ):
-           help_reply = intake_help(
-               latest.content,
-               previous,
-               state["request"].business.autoBookingEnabled,
-               schedule_ready=previous is not None
-               and previous.content.endswith(_SCHEDULE_REPLIES),
-           )
-       followup = (
-           None
-           if unsupported or help_reply
-           else (
-               inspection_suggestion_followup(messages)
-               or inspection_repair_followup(messages)
-               or visit_purpose_followup(messages, raw.workCategory)
-           )
-       )
+        messages = without_cost_questions(domain_messages)
+        request_messages = state["request"].messages
+        _, previous = latest_customer_and_previous_reply(request_messages)
+        help_reply = None
+        if (
+            not unsupported
+            and not cost_question
+            and (len(request_messages) == 1 or request_messages[-2].sender == "AI")
+            and latest == request_messages[-1]
+            and not pending_photos(state)
+            and not state["request"].safetyFlag
+            and not gas_report
+            and intent not in {"ASK_OWNER", "CALLBACK"}
+        ):
+            help_reply = intake_help(
+                latest.content,
+                previous,
+                state["request"].business.autoBookingEnabled,
+                schedule_ready=previous is not None
+                and previous.content.endswith(_SCHEDULE_REPLIES),
+            )
+        followup = (
+            None
+            if unsupported or help_reply
+            else (
+                inspection_suggestion_followup(messages)
+                or inspection_repair_followup(messages)
+                or visit_purpose_followup(messages, raw.workCategory)
+            )
+        )
         if unsupported:
             category = CategoryDecision(value=None, status="UNCONFIRMED")
         elif followup == "INSPECTION_ACCEPTED":
@@ -853,14 +853,14 @@ def build_workflow(
             }
         if state.get("helpReply"):
             return {
-                 "stage": "DECIDE",
-                 "nextAction": NextAction(
-                     action="ANSWER_SIDE_QUESTION",
-                     ruleReason="DONE",
-                     targetFieldKeys=[],
-                     reason="접수 안내 후 이전 질문 유지",
-                 ),
-             }  
+                "stage": "DECIDE",
+                "nextAction": NextAction(
+                    action="ANSWER_SIDE_QUESTION",
+                    ruleReason="DONE",
+                    targetFieldKeys=[],
+                    reason="접수 안내 후 이전 질문 유지",
+                ),
+            }
         if state.get("offTopic") and not state.get("costQuestion"):
             return {
                 "stage": "DECIDE",
