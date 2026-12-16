@@ -87,9 +87,13 @@ from app.intake.symptom_rules import (
     symptoms_contradict,
 )
 from app.intake.unclear_rules import (
+    HEATING_QUESTION,
+    PHOTO_HELP,
+    PHOTO_QUESTION,
     UNCLEAR_ESCALATION_REPLY,
     UNCLEAR_REPLY_PREFIX,
     follows_unclear_reask,
+    intake_help,
     is_unclear_reply,
     latest_customer_and_previous_reply,
     reask_question,
@@ -109,6 +113,8 @@ from app.intake.work_category_rules import (
     inspection_suggestion_followup,
     is_agreement,
     is_inspection_suggestion,
+    is_repair_suggestion,
+    is_work_category_question,
     normalize_work_category,
     visit_purpose_followup,
 )
@@ -116,7 +122,6 @@ from app.intake.work_category_rules import (
 UNCLEAR_REASK_REASON = "고객 답변을 이해하지 못해 앞 질문을 쉽게 다시 물음"
 PHOTO_ONLY_REASON = "사진만 보낸 경우 앞 질문 유지"
 GREETING_REASON = "첫 인사에 답하고 증상 안내"
-HEATING_QUESTION = "방이 따뜻해지지 않는군요. 난방만 안 되나요, 아니면 온수도 안 나오나요?"
 UNCLEAR_ESCALATION_REASON = "고객 답변을 두 번 연속 이해하지 못함"
 WORK_UNRESOLVED_REASON = "작업 유형을 끝내 확인할 수 없음"
 WORK_OWNER_CHECK_REASON = "방문 또는 점검·수리 요청의 작업 판단은 사장님 확인 필요"
@@ -169,6 +174,7 @@ class IntakeState(TypedDict, total=False):
     photoGuidance: list[PhotoGuidance]
     workCategory: CategoryDecision
     workCategoryFollowup: WorkCategoryFollowup | None
+    helpReply: str | None
     safety: Safety
     facts: list[Fact]
     conflicts: list[Conflict]
@@ -350,9 +356,29 @@ def build_workflow(
             state["request"].messages, latest.messageId if unsupported else None
         )
         messages = without_cost_questions(domain_messages)
+        request_messages = state["request"].messages
+        _, previous = latest_customer_and_previous_reply(request_messages)
+        help_reply = None
+        if (
+            not unsupported
+            and not cost_question
+            and (len(request_messages) == 1 or request_messages[-2].sender == "AI")
+            and latest == request_messages[-1]
+            and not pending_photos(state)
+            and not state["request"].safetyFlag
+            and not gas_report
+            and intent not in {"ASK_OWNER", "CALLBACK"}
+        ):
+            help_reply = intake_help(
+                latest.content,
+                previous,
+                state["request"].business.autoBookingEnabled,
+                schedule_ready=previous is not None
+                and previous.content.endswith(_SCHEDULE_REPLIES),
+            )
         followup = (
             None
-            if unsupported
+            if unsupported or help_reply
             else (
                 inspection_suggestion_followup(messages)
                 or inspection_repair_followup(messages)
@@ -418,6 +444,7 @@ def build_workflow(
             else None,
             "workCategory": category,
             "workCategoryFollowup": followup,
+            "helpReply": help_reply,
             "safety": Safety(
                 flag=state["request"].safetyFlag or raw.safety.flag or gas_report,
                 reasons=safety_reasons,
@@ -426,7 +453,7 @@ def build_workflow(
 
     def extract_message(state: IntakeState) -> dict:
         known = message_update(state, Understanding())
-        if GAS_LEAK_REASON in known["safety"].reasons:
+        if GAS_LEAK_REASON in known["safety"].reasons or known.get("helpReply"):
             return known
         messages = [
             m for m in state["request"].messages if m.sender == "CUSTOMER" and m.content.strip()
@@ -510,7 +537,7 @@ def build_workflow(
 
     async def aextract_inputs(state: IntakeState) -> dict:
         known = message_update(state, Understanding())
-        if skip_photo_analysis(known):
+        if skip_photo_analysis(known) or known.get("helpReply"):
             if known.get("unsupportedService") and not known["safety"].flag:
                 return await aextract_message(state)
             return known
@@ -815,6 +842,16 @@ def build_workflow(
                     reason=COST_QUESTION_REASON,
                 ),
             }
+         if state.get("helpReply"):
+             return {
+                 "stage": "DECIDE",
+                 "nextAction": NextAction(
+                     action="ANSWER_SIDE_QUESTION",
+                     ruleReason="DONE",
+                     targetFieldKeys=[],
+                     reason="접수 안내 후 이전 질문 유지",
+                 ),
+             }
         if state.get("offTopic") and not state.get("costQuestion"):
             return {
                 "stage": "DECIDE",
@@ -1009,8 +1046,7 @@ def build_workflow(
                     and req.business.autoBookingEnabled
                     and req.askCounts.get("work_category", -1) < rules.followupLimit
                     and not any(
-                        m.sender == "AI" and m.content.endswith(REPAIR_SUGGESTION)
-                        for m in req.messages
+                        m.sender == "AI" and is_repair_suggestion(m.content) for m in req.messages
                     )
                 ):
                     return {
@@ -1155,6 +1191,26 @@ def build_workflow(
     def generate_reply(state: IntakeState) -> dict:
         action = state["nextAction"]
         assert action is not None
+        if action.action == "ANSWER_SIDE_QUESTION" and (help_reply := state.get("helpReply")):
+            _, previous = latest_customer_and_previous_reply(state["request"].messages)
+            last = previous.content if previous and previous.sender == "AI" else ""
+            if last.endswith(_SCHEDULE_REPLIES):
+                resume = "오른쪽 위 ‘접수’를 눌러 진행해 주세요."
+            elif is_repair_suggestion(last) or is_inspection_suggestion(last):
+                resume = reask_question(previous)
+            elif (
+                is_work_category_question(last)
+                or last.endswith(HEATING_QUESTION)
+                or asked_symptom_change(last)
+            ):
+                resume = last.rsplit("\n\n", 1)[-1]
+            else:
+                resume = "보일러를 쓰시면서 어떤 점이 불편하셨어요?"
+            return {
+                "stage": "SUMMARY",
+                "reply": Reply(content=f"{help_reply}\n\n{resume}"),
+                "interpretations": [],
+            }
         target = action.targetFieldKeys[0] if action.targetFieldKeys else None
         labels = {
             "manufacturer": "보일러 제조사",
@@ -1179,7 +1235,10 @@ def build_workflow(
             content = previous.content.rsplit("\n\n", 1)[-1]
         elif action.action == "ASK_MORE_INFO" and action.reason == UNCLEAR_REASK_REASON:
             _, previous = latest_customer_and_previous_reply(state["request"].messages)
-            content = f"{UNCLEAR_REPLY_PREFIX} {reask_question(previous)}"
+            if previous and is_repair_suggestion(previous.content):
+                content = reask_question(previous)
+            else:
+                content = f"{UNCLEAR_REPLY_PREFIX} {reask_question(previous)}"
         elif action.action == "ASK_MORE_INFO":
             if target == "work_category":
                 followup = state.get("workCategoryFollowup")
@@ -1329,6 +1388,10 @@ def build_workflow(
             content = "현재 문의 내용을 확인했습니다."
         req = state["request"]
         interpretations: list[Interpretation] = []
+        if action.action == "ASK_MORE_INFO":
+            latest, _ = latest_customer_and_previous_reply(req.messages)
+            if latest and PHOTO_QUESTION.search(re.sub(r"\s+", "", latest.content)):
+                content = f"{PHOTO_HELP}\n\n{content}"
         # 모델·오류코드(또는 증상)가 설명서 표에 있으면
         # 증상·조치를 먼저 알려 주고 다음 질문을 잇는다.
         guide = manual_guide_for(state)

@@ -4,6 +4,7 @@ import re
 from typing import Literal
 
 from app.intake.contracts import CategoryDecision, Message
+from app.intake.cost_rules import is_cost_question
 from app.intake.intent_rules import has_work_uncertainty, requests_visit
 from app.intake.symptom_rules import is_current_symptom_report
 
@@ -28,6 +29,7 @@ REPAIR_SUGGESTION = (
     "수리 방문이 가능한 시간을 찾아볼까요? "
     "‘네’라고 하시면 일정을 알아보고, ‘아니요’라고 하시면 사장님께 확인을 부탁드릴게요."
 )
+REPAIR_SUGGESTION_REASK = "수리 방문 시간을 먼저 알아볼까요? 지금 바로 예약되지는 않아요."
 WORK_CATEGORY_QUESTION = (
     "어떤 작업을 원하시는지 알려주실 수 있을까요? (점검, 수리, 교체 등) "
     "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
@@ -150,6 +152,10 @@ def is_inspection_suggestion(content: str) -> bool:
     return content.endswith(_SUGGESTIONS)
 
 
+def is_repair_suggestion(content: str) -> bool:
+    return content.endswith((REPAIR_SUGGESTION, REPAIR_SUGGESTION_REASK))
+
+
 def is_short_yes_or_no(text: str) -> bool:
     """'ㅇㅇ·ㅇㅋ·ㄴㄴ'처럼 자음만 써도 뜻이 있는 동의·거절인지 본다."""
     text = re.sub(r"\s+", "", text)
@@ -196,7 +202,7 @@ def inspection_suggestion_followup(messages: list[Message]) -> WorkCategoryFollo
     )
     if previous_reply is None or previous_reply.sender == "OWNER":
         return None
-    if previous_reply.content.endswith(REPAIR_SUGGESTION):
+    if is_repair_suggestion(previous_reply.content):
         if _accepts_visit(latest) or re.fullmatch(r"수리(?:요|해주세요)?[.!]*", latest):
             return "REPAIR_ACCEPTED"
         if (
@@ -233,7 +239,7 @@ def inspection_suggestion_followup(messages: list[Message]) -> WorkCategoryFollo
             if _WORK_WORD.search(text) or doesnt_know_work(text):
                 return None
             continue
-        if message.content.endswith(REPAIR_SUGGESTION):
+        if is_repair_suggestion(message.content):
             answer = messages[i + 1]
             if answer.sender == "CUSTOMER" and _accepts_visit(re.sub(r"\s+", "", answer.content)):
                 return "REPAIR_ACCEPTED"
@@ -426,7 +432,7 @@ def normalize_work_category(
             "LEAK": r"누수",
         }[category.value]
         for message in reversed(messages):
-            if message.sender != "CUSTOMER":
+            if message.sender != "CUSTOMER" or is_cost_question(message.content):
                 continue
             text = _work_selection(re.sub(r"[^\S\n]+", "", message.content))
             for clause in reversed(re.split(r"[.!?。！？,，;；\n]+|지만|(?<=없고)", text)):
