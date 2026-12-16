@@ -842,16 +842,16 @@ def build_workflow(
                     reason=COST_QUESTION_REASON,
                 ),
             }
-         if state.get("helpReply"):
-             return {
-                 "stage": "DECIDE",
-                 "nextAction": NextAction(
-                     action="ANSWER_SIDE_QUESTION",
-                     ruleReason="DONE",
-                     targetFieldKeys=[],
-                     reason="접수 안내 후 이전 질문 유지",
-                 ),
-             }
+        if state.get("helpReply"):
+            return {
+                "stage": "DECIDE",
+                "nextAction": NextAction(
+                    action="ANSWER_SIDE_QUESTION",
+                    ruleReason="DONE",
+                    targetFieldKeys=[],
+                    reason="접수 안내 후 이전 질문 유지",
+                ),
+            }
         if state.get("offTopic") and not state.get("costQuestion"):
             return {
                 "stage": "DECIDE",
