@@ -303,6 +303,17 @@ def test_field_evidence_does_not_imply_whole_photo_is_processed():
         ("방이 더운 건 아니에요", False),
         ("방이 더운지 모르겠어요", False),
         ("날씨가 더워요", False),
+        # CodeRabbit #46: '더운'·'뜨거운' 꼴과, 활용 어미 뒤의 부정
+        ("방이 너무 더운데요", True),
+        ("방이 너무 더운 편이에요", True),
+        ("바닥이 뜨거운 편이에요", True),
+        ("온도가 안 내려가는데요", True),
+        ("온도 조절이 잘 안 되네요", True),
+        ("난방이 안 꺼지는 건 아니에요", False),
+        ("난방이 안 꺼지는지 모르겠어요", False),
+        ("온도가 안 내려가는 건 아니에요", False),
+        ("온도 조절이 안 되는 건 아니에요", False),
+        ("바닥이 뜨거운 건 아니에요", False),
     ],
 )
 def test_symptom_needs_a_target_and_observed_state(value, specific):
