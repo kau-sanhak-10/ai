@@ -5,6 +5,7 @@ import pytest
 from app.intake.contracts import Photo
 from app.intake.graph import (
     AUTO_BOOKING_OFF_REPLY,
+    HEATING_QUESTION,
     SCHEDULE_READY_REPLY,
     SCHEDULE_REPEAT_REPLY,
     WORK_ESCALATION_REPLY,
@@ -306,6 +307,33 @@ def test_no_automatic_booking_without_inspection_gets_owner_check(previous):
     assert result.reply.content != INSPECTION_SUGGESTION
 
 
+@pytest.mark.parametrize("answer", ["난방만요", "온수는 잘 나와요. 난방만 안 돼요", "둘 다요"])
+def test_greeting_does_not_spend_symptom_question_or_skip_heating(answer):
+    turns = [("AI", GREETING)]
+    results = []
+    for text in ("안녕하세요!", "방이 너무 추워요", answer):
+        turns.append(("CUSTOMER", text))
+        req = chat(*turns, categories=("REPAIR",), ask_counts=_spring_ask_counts(results))
+        req.fields = []
+        result = run(req, FakeProvider(work_category=None))
+        results.append(result)
+        turns.append(("AI", result.reply.content))
+    assert results[0].reply.content.startswith("안녕하세요")
+    assert results[0].nextAction.targetFieldKeys == []
+    assert results[1].reply.content == HEATING_QUESTION
+    assert result.nextAction.targetFieldKeys == ["work_category"]
+    assert (result.facts[0].value == "난방 및 온수 안 됨") == (answer == "둘 다요")
+
+
+@pytest.mark.parametrize("answer", ["네 부탁드려요", "네, 방문해 주세요", "예 부탁드립니다"])
+def test_polite_visit_acceptance_requires_proposal(answer):
+    req = chat(("AI", REPAIR_SUGGESTION), ("CUSTOMER", answer), categories=("REPAIR",))
+    model = FakeProvider(work_category=None)
+    assert run(req, model).nextAction.action == "CHECK_SCHEDULE"
+    req.messages[0].content = WORK_CATEGORY_QUESTION
+    assert run(req, model).nextAction.action != "CHECK_SCHEDULE"
+
+
 @pytest.mark.parametrize("inferred", [None, "INSPECTION", "REPAIR", "LEAK", "REPLACEMENT"])
 @pytest.mark.parametrize("with_photo", [False, True])
 def test_heating_intake_waits_for_work_answer(inferred, with_photo):
@@ -335,6 +363,9 @@ def test_heating_intake_waits_for_work_answer(inferred, with_photo):
         ]
     second = run(req, model)
     assert ("보일러 제조사: 경동나비엔" in second.reply.content) == with_photo
+    if with_photo:
+        assert "확인해 주세요" not in second.reply.content
+        assert second.reply.content.count("?") == 1
     assert "증상:" not in second.reply.content
     assert model.image_calls == int(with_photo)
     assert not second.conflicts
@@ -383,7 +414,9 @@ def test_later_photo_keeps_accepted_repair_without_repeating_old_readings():
     assert result.reply.content.endswith(SCHEDULE_REPEAT_REPLY)
 
 
-@pytest.mark.parametrize("text", ["집이 좀 추워요", "방이 너무 추운데요?", "실내가 추워요"])
+@pytest.mark.parametrize(
+    "text", ["집이 좀 추워요", "방이 너무 추운데요?", "실내가 추워요", "안녕하세요, 방이 추워요"]
+)
 def test_cold_room_is_not_a_confirmed_heating_failure(text):
     req = chat(("AI", GREETING), ("CUSTOMER", text), categories=("REPAIR",))
     req.fields = []
