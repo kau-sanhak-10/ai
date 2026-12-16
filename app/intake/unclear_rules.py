@@ -11,7 +11,7 @@
 import re
 
 from app.intake.contracts import Message
-from app.intake.intent_rules import is_cost_question
+from app.intake.cost_rules import is_cost_question, strip_cost_reply
 from app.intake.work_category_rules import (
     INSPECTION_SUGGESTION_REASK,
     REPAIR_QUESTION,
@@ -77,8 +77,8 @@ def follows_unclear_reask(previous: Message | None) -> bool:
         previous is not None
         and previous.sender == "AI"
         and (
-            previous.content.startswith(UNCLEAR_REPLY_PREFIX)
-            or previous.content == REPAIR_SUGGESTION_REASK
+            strip_cost_reply(previous.content).startswith(UNCLEAR_REPLY_PREFIX)
+            or strip_cost_reply(previous.content) == REPAIR_SUGGESTION_REASK
         )
     )
 

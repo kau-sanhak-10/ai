@@ -40,6 +40,10 @@ _UNCERTAINTY_TOPIC = re.compile(
 _REVIEW_PERSON = re.compile(r"사장님|담당자|기사님|전문가")
 _REVIEW_ACTION = re.compile(r"확인|판단|봐주|봐줘|보아주|살펴|점검")
 _VISIT_ACTION = re.compile(r"방문|와서|와주|와줘|오셔서")
+_SYMPTOM_CONNECTIVE = re.compile(
+    r"(?:온수|난방|물|전원|전기|화면|불)(?:이|가|은|는|도|만)?"
+    r"(?:전혀|계속|갑자기|아예|잘|아직|제대로)*안(?:나|들어)와서$"
+)
 _VISIT_CANCELLATION = re.compile(r"취소|오지마|오지말|오시지마|오시지말")
 
 
@@ -65,6 +69,14 @@ def has_work_uncertainty(message: str) -> bool:
     return False
 
 
+def _has_visit_action(compact: str) -> bool:
+    # '아무나 와서'·'안으로 들어와서'는 살리고, 고장 대상에 이어진 부정 연결 어미만 제외한다.
+    return any(
+        match.group() != "와서" or not _SYMPTOM_CONNECTIVE.search(compact[: match.end()])
+        for match in _VISIT_ACTION.finditer(compact)
+    )
+
+
 def _is_request(clause: str, intent: str, *, latest_message: str) -> bool:
     compact = re.sub(r"\s+", "", clause)
     # '해주셨으면 해요'의 희망 어미만 과거 판정에서 제외한다. 주변의 과거·인용은 유지한다.
@@ -79,11 +91,11 @@ def _is_request(clause: str, intent: str, *, latest_message: str) -> bool:
         return bool(
             has_work_uncertainty(latest_message)
             and not _VISIT_CANCELLATION.search(compact)
-            and (_REVIEW_PERSON.search(compact) or _VISIT_ACTION.search(compact))
+            and (_REVIEW_PERSON.search(compact) or _has_visit_action(compact))
             and _REVIEW_ACTION.search(compact)
         )
     if intent == "BOOK":
-        return bool(_VISIT_ACTION.search(compact) and not _VISIT_CANCELLATION.search(compact))
+        return bool(_has_visit_action(compact) and not _VISIT_CANCELLATION.search(compact))
     return intent == "CALLBACK" and bool(_CALLBACK_TOPIC.search(compact))
 
 

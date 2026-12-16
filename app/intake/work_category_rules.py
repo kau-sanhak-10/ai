@@ -4,7 +4,9 @@ import re
 from typing import Literal
 
 from app.intake.contracts import CategoryDecision, Message
-from app.intake.intent_rules import has_work_uncertainty, is_cost_question, requests_visit
+from app.intake.cost_rules import is_cost_question
+from app.intake.intent_rules import has_work_uncertainty, requests_visit
+from app.intake.symptom_rules import is_current_symptom_report
 
 INSPECTION_REPAIR_QUESTION = (
     "먼저 상태를 점검받고 필요하면 수리하는 방향을 원하시나요? "
@@ -32,6 +34,10 @@ WORK_CATEGORY_QUESTION = (
     "어떤 작업을 원하시는지 알려주실 수 있을까요? (점검, 수리, 교체 등) "
     "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요."
 )
+PIPE_NOISE_WORK_QUESTION = "어떤 작업을 원하시나요? (점검, 수리 등)"
+PIPE_NOISE_PHOTO_REQUEST = (
+    "가능하시다면 보일러 본체(모델명 스티커)와 소리가 나는 {target} 부분 사진도 함께 보내주세요."
+)
 # 같은 문장을 반복하지 않도록 보완 횟수마다 다르게 묻는다. (보완 1번째, 2번째)
 WORK_CATEGORY_RETRY_QUESTIONS = (
     "어렵게 생각 안 하셔도 돼요. 고장 난 걸 고치고 싶으신지, "
@@ -53,6 +59,11 @@ INSPECTION_SUGGESTION_REASK = (
 )
 _WORK_QUESTIONS = (
     WORK_CATEGORY_QUESTION,
+    PIPE_NOISE_WORK_QUESTION,
+    *(
+        f"{PIPE_NOISE_WORK_QUESTION}\n{PIPE_NOISE_PHOTO_REQUEST.format(target=target)}"
+        for target in ("배관", "파이프")
+    ),
     REPAIR_QUESTION,
     *WORK_CATEGORY_RETRY_QUESTIONS,
     WORK_CATEGORY_REASK,
@@ -74,7 +85,10 @@ _INSPECTION_REPAIR = re.compile(
     r"점검(?:받고|후|하고)(?:필요하면|필요시)수리"
 )
 _WORK_WORD = re.compile(r"점검|수리|누수|교체")
-_REJECTED_WORK = re.compile(r"원하지않|원치않|하지마|하지말|주지마|주지말|말고|아니라|필요없")
+_REJECTED_WORK = re.compile(
+    r"원하지않|원치않|하지마|하지말|주지마|주지말|말고|아니라|필요없|"
+    r"싶(?:지|진)않|싶(?:다는|은)(?:건|것|게|뜻|말|의미)(?:이|가|은|는|도)?아[니닌님닙]"
+)
 _AGREEMENT = re.compile(
     r"^(?:(?:네|예|응|넵)[,，]?)?"
     r"(?:그렇다|그렇습니다|그래요|그렇게해주세요|그렇게할게요|맞아요|맞습니다|좋아요)"
@@ -84,10 +98,40 @@ _AGREEMENT = re.compile(
 )
 # 채팅 줄임말 거절: 'ㄴㄴ'
 _SHORT_REFUSAL = re.compile(r"(?:ㄴㄴ+|노노)[.!~]*")
+_AFFIRMATIVE_WISH = r"(?:하고|받고)\s*싶(?:어요|습니다|네요|다|은데요)"
 _WORK_REQUEST = re.compile(
-    r"원해|원합|원하|받고싶|해주세요|해줘|부탁|요청|진행|와주(?:세요|실)|와줘"
+    rf"원해|원합|원하|{_AFFIRMATIVE_WISH}(?=$|[\s.!?~。！？,，;；])|"
+    r"해주세요|해줘|부탁|요청|진행|와주(?:세요|실)|와줘"
 )
 _CONDITIONAL_REPAIR = re.compile(r"필요(?:하면|시)(?:에는)?수리")
+_WORK_QUOTES = re.compile(
+    r""" "[^"\n]*" | '[^'\n]*' | “[^”\n]*” | ‘[^’\n]*’ | 「[^」\n]*」 | 『[^』\n]*』 """, re.X
+)
+_REPORTED_WORK = re.compile(
+    r"(?:점검|수리|누수|교체).*?"
+    r"(?:예문|인용|문구|(?:라고|라는|다고|다는)(?:하|했|말|적|써|쓴|들|전))"
+)
+
+
+def _asserted_work_content(content: str) -> str:
+    """인용된 요청과 전달·예시 절은 작업 선택의 근거로 사용하지 않는다."""
+
+    def unquote_selection(match: re.Match[str]) -> str:
+        word = match.group()[1:-1].strip()
+        following = re.sub(r"\s+", "", content[match.end() :])
+        # '수리'로 해달라는 실제 선택은 따옴표 안의 예문과 구분한다.
+        if _WORK_WORD.fullmatch(word) and re.match(
+            r"(?:으로|로|을|를)?(?:원해|원합|해주세요|해줘|받고싶|하고싶|부탁|요청)", following
+        ):
+            return word
+        return " "
+
+    unquoted = _WORK_QUOTES.sub(unquote_selection, content)
+    return "\n".join(
+        clause
+        for clause in re.split(r"[.!?。！？,，;；\n]+", unquoted)
+        if not _REPORTED_WORK.search(re.sub(r"\s+", "", clause))
+    )
 
 
 def _work_selection(text: str) -> str:
@@ -96,7 +140,9 @@ def _work_selection(text: str) -> str:
     return selection.replace("누수수리", "누수")
 
 
-def _is_single_work_request(text: str) -> bool:
+def _is_single_work_request(content: str) -> bool:
+    asserted = _asserted_work_content(content)
+    text = re.sub(r"\s+", "", asserted)
     selection = _work_selection(text)
     return bool(
         len(set(_WORK_WORD.findall(selection))) == 1
@@ -106,6 +152,7 @@ def _is_single_work_request(text: str) -> bool:
         and not _CONDITIONAL_REPAIR.search(text)
         and (
             _WORK_REQUEST.search(text)
+            or _WORK_REQUEST.search(asserted)
             or re.fullmatch(r"(?:점검|수리|누수|교체)(?:요)?[.!?]*", text)
         )
     )
@@ -197,7 +244,7 @@ def inspection_suggestion_followup(messages: list[Message]) -> WorkCategoryFollo
             return "OWNER_CHECK"
         return None
     if is_inspection_suggestion(previous_reply.content):
-        if _is_single_work_request(latest):
+        if _is_single_work_request(messages[latest_index].content):
             return None
         if _accepts_visit(latest):
             return "INSPECTION_ACCEPTED"
@@ -210,7 +257,7 @@ def inspection_suggestion_followup(messages: list[Message]) -> WorkCategoryFollo
             return "OWNER_CHECK"
         return None
     if previous_reply.content.endswith(_WORK_QUESTIONS):
-        if _is_single_work_request(latest) or _WORK_WORD.search(latest):
+        if _is_single_work_request(messages[latest_index].content) or _WORK_WORD.search(latest):
             return None
         return "SUGGEST_INSPECTION" if doesnt_know_work(latest) else None
     # 앞선 점검 제안에 동의한 뒤 다른 작업이나 모름을 말하지 않았으면 점검을 유지한다.
@@ -255,7 +302,7 @@ def visit_purpose_followup(
         and previous_reply.sender == "AI"
         and is_visit_purpose_question(previous_reply.content)
     ):
-        if _is_single_work_request(latest):
+        if _is_single_work_request(messages[latest_index].content):
             return None
         if _REJECTED_WORK.search(latest) or re.search(r"취소|싫", latest):
             return "UNRESOLVED"
@@ -283,7 +330,7 @@ def visit_purpose_followup(
                 category_word
             }:
                 break
-            if _is_single_work_request(text):
+            if _is_single_work_request(message.content):
                 return None
             if (
                 _REJECTED_WORK.search(text)
@@ -312,7 +359,7 @@ def inspection_repair_followup(messages: list[Message]) -> WorkCategoryFollowup 
         return None
 
     # 최신 고객이 한 작업으로 바꿨으면 이전 복수 요청을 다시 적용하지 않는다.
-    if _is_single_work_request(latest):
+    if _is_single_work_request(messages[latest_index].content):
         return None
 
     if (
@@ -363,6 +410,39 @@ def _has_target(pattern: re.Pattern[str], text: str) -> bool:
     return any(not _DENIED.match(text[match.end() :]) for match in pattern.finditer(text))
 
 
+_CURRENT_WORK_WISH = re.compile(
+    rf"(?P<work>수리|점검)(?:를|을|만)?{_AFFIRMATIVE_WISH}[.!~,，;；。！]*$"
+)
+_NON_CURRENT_WISH = re.compile(
+    r"(?:으|다|라|하|되|돼|오|와|지|이|기|나|가|추|우)면|"
+    r"(?:을|올|갈|할|될|날|일|길|울|출)때|경우|가정|예문|라고|라는|했|하셨"
+)
+
+
+def _current_work_wish(content: str) -> CategoryDecision | None:
+    text = re.sub(r"\s+", "", content)
+    match = _CURRENT_WORK_WISH.search(text)
+    if match is None or not _is_single_work_request(content):
+        return None
+    if set(_WORK_WORD.findall(_work_selection(text))) != {match["work"]}:
+        return None
+    prefix = text[: match.start()].rstrip(".!~,，;；。！")
+    if _NON_CURRENT_WISH.search(prefix):
+        return None
+    # 가장 가까운 절의 대상만 사용한다. 앞 절의 보일러 증상으로 다른 설비의 희망을 확정하지 않는다.
+    prefix = re.split(r"[.!~。！,，;；]+", prefix)[-1]
+    # 단독 작업 희망 또는 현재 증상에 이어진 희망만 보완한다. 조건·과거·인용은 제외한다.
+    if (
+        prefix
+        and not is_current_symptom_report(prefix)
+        and not re.fullmatch(r"보일러(?:를|는|만|도)?", prefix)
+    ):
+        return None
+    return CategoryDecision(
+        value="REPAIR" if match["work"] == "수리" else "INSPECTION", status="CONFIRMED"
+    )
+
+
 def normalize_work_category(
     category: CategoryDecision, messages: list[Message]
 ) -> CategoryDecision:
@@ -370,7 +450,11 @@ def normalize_work_category(
 
     최신 고객의 명시적 교체 대상부터 본다. 단순 후속 답변이면 앞선 고객의 대상 근거를
     재사용하며 AI/OWNER 문구는 근거로 쓰지 않는다. 유한한 규칙 밖의 대상은 다시 확인한다.
+    모델이 놓친 명확한 현재의 점검·수리 희망은 고객 원문으로 보완한다.
     """
+    latest = next((message for message in reversed(messages) if message.sender == "CUSTOMER"), None)
+    if latest is not None and (wish := _current_work_wish(latest.content)):
+        category = wish
     if category.value in {"INSPECTION", "REPAIR", "LEAK"} and category.status == "CONFIRMED":
         # 증상을 설명한 것만으로 점검·수리를 선택한 것은 아니다. AI가 나열한 선택지도 제외.
         evidence = {
@@ -381,7 +465,7 @@ def normalize_work_category(
         for message in reversed(messages):
             if message.sender != "CUSTOMER" or is_cost_question(message.content):
                 continue
-            text = _work_selection(re.sub(r"[^\S\n]+", "", message.content))
+            text = _work_selection(re.sub(r"[^\S\n]+", "", _asserted_work_content(message.content)))
             for clause in reversed(re.split(r"[.!?。！？,，;；\n]+|지만|(?<=없고)", text)):
                 if re.search(evidence, clause) or (
                     category.value == "REPAIR" and _has_target(_PART_REPLACEMENT, clause)
@@ -397,7 +481,7 @@ def normalize_work_category(
     for message in reversed(messages):
         if message.sender != "CUSTOMER":
             continue
-        text = re.sub(r"\s+", "", message.content)
+        text = re.sub(r"\s+", "", _asserted_work_content(message.content))
         part = _has_target(_PART_REPLACEMENT, text)
         unit = _has_target(_UNIT_REPLACEMENT, text)
         if part and unit:
