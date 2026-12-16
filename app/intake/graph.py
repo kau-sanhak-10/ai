@@ -371,7 +371,7 @@ def build_workflow(
         else:
             category = normalize_work_category(raw.workCategory, messages)
         observations = boiler_service_observations(
-          raw.observations, state["request"].messages, domain_messages
+            raw.observations, state["request"].messages, domain_messages
         )
         symptom = GREETING.sub("", latest.content.strip())
         _, previous = latest_customer_and_previous_reply(messages)
