@@ -77,6 +77,28 @@ def test_large_phone_photo_is_reduced_before_exif_copy(monkeypatch):
     assert result.getpixel((0, 0)) == (255, 255, 255)
 
 
+def test_48mp_iphone_photo_is_read_at_reduced_size_with_rotation():
+    """12/16: 아이폰 4800만 화소(8064x6048) 사진이 화소 한도에 걸려 분석 전체가 실패했다."""
+    source = BytesIO()
+    exif = Image.Exif()
+    exif[274] = 6  # 90° clockwise
+    Image.new("RGB", (8064, 6048), "white").save(source, format="JPEG", exif=exif)
+    result = decode_photo(source.getvalue())
+    assert result.size == (1536, 2048)
+    assert result.getpixel((0, 0)) == (255, 255, 255)
+
+
+def test_jpeg_still_rejected_when_reduced_size_is_over_limit(monkeypatch):
+    source = BytesIO()
+    Image.new("RGB", (8064, 6048), "white").save(source, format="JPEG")
+    # 2048에 맞춰 줄여 읽으면 4032x3024 - 그래도 한도를 넘으면 거절한다.
+    monkeypatch.setattr("app.intake.photo_vision.MAX_PIXELS", 4032 * 3024 - 1)
+    from app.common.errors import BusinessException
+
+    with pytest.raises(BusinessException):
+        decode_photo(source.getvalue())
+
+
 def test_pillow_transparency_and_pixel_limits(monkeypatch):
     source = BytesIO()
     Image.new("RGBA", (2, 2), (10, 20, 30, 0)).save(source, format="PNG")
