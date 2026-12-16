@@ -246,7 +246,12 @@ def _manual_guide(state: IntakeState) -> Guide | None:
     """
     req = state["request"]
     action = state.get("nextAction")
-    if req.handlerMode != "AI" or action is None or action.action == "UNSERVICEABLE":
+    if (
+        req.handlerMode != "AI"
+        or action is None
+        or action.action == "UNSERVICEABLE"
+        or state.get("unsupportedService")
+    ):
         return None
     safety = state["safety"]
     if safety.flag or GAS_LEAK_REASON in safety.reasons:
@@ -1115,14 +1120,10 @@ def build_workflow(
                 continue
             if message.sender == "OWNER":
                 return ""
-            previous = strip_cost_reply(message.content).rsplit("\n\n", 1)[-1].strip()
-            if not previous:
-                continue
-            if previous == UNSUPPORTED_SERVICE_REPLY:
-                break
-            if previous.endswith(_SCHEDULE_REPLIES):
-                return SCHEDULE_REPEAT_REPLY
-            if previous in {
+            previous = strip_cost_reply(message.content).strip()
+            # 종료 안내를 먼저 판별해 이관 뒤의 비용 질문에 접수 문단만 반복하지 않는다.
+            owner_reply = previous.removesuffix(f"\n\n{OWNER_INTAKE_GUIDANCE}")
+            if owner_reply.rsplit("\n\n", 1)[-1].strip() in {
                 OWNER_CHECK_REPLY,
                 WORK_ESCALATION_REPLY,
                 AUTO_BOOKING_OFF_REPLY,
@@ -1131,6 +1132,13 @@ def build_workflow(
                 "남겨주신 내용을 바탕으로 상담을 이어가 주세요.",
             }:
                 return ""
+            previous = previous.rsplit("\n\n", 1)[-1].strip()
+            if not previous:
+                continue
+            if previous == UNSUPPORTED_SERVICE_REPLY:
+                break
+            if previous.endswith(_SCHEDULE_REPLIES):
+                return SCHEDULE_REPEAT_REPLY
             if not previous.startswith("안녕하세요"):
                 return previous
             break

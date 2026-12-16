@@ -39,6 +39,12 @@ _EQUIPMENT = re.compile(r"보일러|" + _OTHER_EQUIPMENT, re.I)
 _CANONICAL_FAILURE = re.compile(
     r"(?:난방|온수|전원)(?:\s*(?:,|및)\s*(?:난방|온수|전원))*\s*안\s*됨"
 )
+_LEAK_REPORT = re.compile(
+    r"(?:(?:보일러|배관|파이프)(?:에서|에서는|쪽에서|가|는|이|은)?)?"
+    r"(?:물(?:이|가)?(?:샘|새(?:요|네요|고있어요|고있습니다))|"
+    r"누수(?:가|이)?(?:나요|있어요|발생해요)?)"
+    r"[.!~。！]*"
+)
 
 
 def _active_text(text: str) -> str:
@@ -168,6 +174,9 @@ def _supports_value(item: RawObservation, excerpt: str) -> bool:
         return True
     if item.fieldKey != "symptom" or not is_specific_symptom(excerpt):
         return False
+    # 물샘·누수 정규화도 현재 원문이 같은 현상을 직접 설명할 때만 보존한다.
+    if compact_value in {"물샘", "누수"} and _LEAK_REPORT.fullmatch(re.sub(r"\s+", "", excerpt)):
+        return True
     value_summary, source_summary = symptom_summary(item.value), symptom_summary(excerpt)
     if normalized := re.fullmatch(r"(난방|온수|전원)(?:불작동|안됨)", compact_value):
         value_summary = f"{normalized[1]} 안 됨"
