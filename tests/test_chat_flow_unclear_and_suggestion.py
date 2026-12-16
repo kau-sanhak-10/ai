@@ -19,6 +19,7 @@ from app.intake.unclear_rules import (
 from app.intake.work_category_rules import (
     INSPECTION_SUGGESTION,
     INSPECTION_SUGGESTION_REASK,
+    REPAIR_QUESTION,
     REPAIR_SUGGESTION,
     WORK_CATEGORY_QUESTION,
     WORK_CATEGORY_REASK,
@@ -391,6 +392,71 @@ def test_heating_intake_waits_for_work_answer(inferred, with_photo):
     accepted = run(req, model)
     assert accepted.workCategory.value == "REPAIR"
     assert accepted.nextAction.action == "CHECK_SCHEDULE"
+
+
+@pytest.mark.parametrize("text", ["내일 오후도 되나요?", "언제 오실 수 있나요?", "네?", "네？"])
+def test_visit_question_waits_for_explicit_acceptance(text):
+    turns = [("AI", REPAIR_SUGGESTION), ("CUSTOMER", text)]
+    counts = {"work_category": 1}
+    model = FakeProvider(work_category=None)
+    result = run(chat(*turns, categories=("REPAIR",), ask_counts=counts), model)
+    assert not result.nextAction.targetFieldKeys
+    assert result.workCategory.status == "UNCONFIRMED"
+    assert "수리 방문 시간" in result.reply.content
+    if not text.startswith("네"):
+        assert "연락처와 주소" in result.reply.content
+    for answer, action in [("네 부탁드려요", "CHECK_SCHEDULE"), ("아니요", "ESCALATE_TO_OWNER")]:
+        req = chat(
+            *turns,
+            ("AI", result.reply.content),
+            ("CUSTOMER", answer),
+            ask_counts=counts,
+            categories=("REPAIR",),
+        )
+        assert run(req, model).nextAction.action == action
+
+
+@pytest.mark.parametrize(
+    ("text", "answer"),
+    [
+        ("사진이 없는데 괜찮을까요?", "글로만"),
+        ("조절기 사진 보내도 될까요?", "+ 버튼"),
+        ("수리 비용은 얼마 정도 나오나요?", "비용은 사장님이"),
+        ("모델명은 맞는데 오류코드는 달라요", "정확한 오류코드"),
+        ("네, 맞아요", "사진 내용을 확인"),
+    ],
+)
+def test_side_question_preserves_work_prompt_and_does_not_book(text, answer):
+    prompt = "사진에서 이렇게 읽었어요.\n오류코드: E003\n\n" + REPAIR_QUESTION
+    turns = [("AI", prompt), ("CUSTOMER", text)]
+    counts = {"work_category": 0}
+    model = FakeProvider()
+    result = run(chat(*turns, categories=("REPAIR",), ask_counts=counts), model)
+    assert result.nextAction.action == "ANSWER_SIDE_QUESTION"
+    assert not result.nextAction.targetFieldKeys and not result.facts
+    assert result.workCategory.status == "UNCONFIRMED"
+    assert answer in result.reply.content and "E003" not in result.reply.content
+    assert result.reply.content.endswith(REPAIR_QUESTION)
+    req = chat(
+        *turns,
+        ("AI", result.reply.content),
+        ("CUSTOMER", "잘 모르겠어요"),
+        categories=("REPAIR",),
+        ask_counts=counts,
+    )
+    assert run(req, model).reply.content == REPAIR_SUGGESTION
+
+
+def test_help_preserves_safety_and_scheduling_limits():
+    req = chat(("AI", GREETING), ("CUSTOMER", "내일 오후도 되나요?"), automatic=False)
+    model = FakeProvider(work_category=None)
+    assert "사장님이 일정을 확인" in run(req, model).reply.content
+    req.messages[-1].content = "좀 추운거 같아요. 조절기 사진 보여 드리면 되나요?"
+    req.fields = []
+    assert "+ 버튼" in run(req, model).reply.content
+    req.messages[-1].content = "가스 냄새가 나요. 사진 보내도 될까요?"
+    result = run(req, model)
+    assert result.nextAction.ruleReason == "SAFETY" and "+ 버튼" not in result.reply.content
 
 
 @pytest.mark.parametrize("answer", ["아니요", "잘 모르겠어요", "사장님 확인"])

@@ -43,6 +43,17 @@ _VISIT_ACTION = re.compile(r"방문|와서|와주|와줘|오셔서")
 _VISIT_CANCELLATION = re.compile(r"취소|오지마|오지말|오시지마|오시지말")
 
 
+def is_cost_question(text: str) -> bool:
+    return bool(
+        re.fullmatch(
+            r"(?:보일러)?(?:출장|방문|수리|점검|교체)?(?:비용|비|요금|가격|견적)(?:이|은|는|가|도)?"
+            r"(?:(?:얼마(?:정도)?|어떻게|따로|좀)?(?:나오나요|드나요|드려요|들어요|나와요|인가요|"
+            r"일까요|예요|에요|죠|되나요|있나요|궁금해요|알수있나요|알려주세요|요)?)",
+            re.sub(r"\s+", "", text).rstrip(".?!~？"),
+        )
+    )
+
+
 def has_work_uncertainty(message: str) -> bool:
     """참고정보를 모르는 설명과 작업 판단을 못 하는 설명을 구분한다."""
     for clause in _CLAUSE_BREAK.split(re.sub(r"\s+", "", message)):
