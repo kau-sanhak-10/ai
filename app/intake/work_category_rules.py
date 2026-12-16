@@ -167,6 +167,16 @@ def _accepts(text: str) -> bool:
     return bool(_AGREEMENT.fullmatch(text)) and not re.search(r"[?？]$", text)
 
 
+def _accepts_visit(text: str) -> bool:
+    # 방문 제안에 대한 답으로만 인정한다. 증상 정정에 대한 동의와 구분한다.
+    return _accepts(text) or bool(
+        re.fullmatch(
+            r"(?:(?:네|예|넵)[,，.!]?)?(?:그렇게|방문)?(?:부탁드려요|부탁드립니다|해주세요)[.!~]*",
+            text,
+        )
+    )
+
+
 def inspection_suggestion_followup(messages: list[Message]) -> WorkCategoryFollowup | None:
     """작업 유형을 모르는 고객에게 점검을 제안하고, 동의하면 점검으로 확정한다.
 
@@ -187,7 +197,7 @@ def inspection_suggestion_followup(messages: list[Message]) -> WorkCategoryFollo
     if previous_reply is None or previous_reply.sender == "OWNER":
         return None
     if previous_reply.content.endswith(REPAIR_SUGGESTION):
-        if _accepts(latest) or re.fullmatch(r"수리(?:요|해주세요)?[.!]*", latest):
+        if _accepts_visit(latest) or re.fullmatch(r"수리(?:요|해주세요)?[.!]*", latest):
             return "REPAIR_ACCEPTED"
         if (
             doesnt_know_work(latest)
@@ -199,7 +209,7 @@ def inspection_suggestion_followup(messages: list[Message]) -> WorkCategoryFollo
     if is_inspection_suggestion(previous_reply.content):
         if _is_single_work_request(latest):
             return None
-        if _accepts(latest):
+        if _accepts_visit(latest):
             return "INSPECTION_ACCEPTED"
         if (
             doesnt_know_work(latest)
@@ -225,12 +235,12 @@ def inspection_suggestion_followup(messages: list[Message]) -> WorkCategoryFollo
             continue
         if message.content.endswith(REPAIR_SUGGESTION):
             answer = messages[i + 1]
-            if answer.sender == "CUSTOMER" and _accepts(re.sub(r"\s+", "", answer.content)):
+            if answer.sender == "CUSTOMER" and _accepts_visit(re.sub(r"\s+", "", answer.content)):
                 return "REPAIR_ACCEPTED"
             return None
         if is_inspection_suggestion(message.content):
             answer = next((m for m in messages[i + 1 :] if m.sender == "CUSTOMER"), None)
-            accepted = answer is not None and _accepts(re.sub(r"\s+", "", answer.content))
+            accepted = answer is not None and _accepts_visit(re.sub(r"\s+", "", answer.content))
             return "INSPECTION_ACCEPTED" if accepted else None
     return None
 

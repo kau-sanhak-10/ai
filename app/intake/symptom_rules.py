@@ -110,9 +110,28 @@ def reports_possible_gas_leak(value: str) -> bool:
     return False
 
 
+GREETING = re.compile(r"^(?:안녕(?:하세요|하십니까|하세용)?|여보세요)[\s,.!~?，。！？]*")
+
+
+def heating_answer(value: str) -> str | None:
+    """'난방만 안 되나요, 아니면 온수도 안 나오나요?'에 대한 명시적인 답만 보완한다."""
+    compact = re.sub(r"\s+", "", value).rstrip(".!~")
+    if re.fullmatch(r"난방만(?:요|이요|입니다)?", compact):
+        return "난방만 안 돼요"
+    if re.fullmatch(r"(?:둘|두개)다(?:요|예요|안돼요|안됩니다)?", compact):
+        return "난방이 안 되고 온수도 안 나와요"
+    if re.fullmatch(
+        r"온수(?:는|가)?(?:잘)?(?:나와요|나오는데|나오고|나옵니다)[.,!]?"
+        r"난방(?:만|이|은)(?:잘)?안(?:돼요|됩니다|되네요)",
+        compact,
+    ):
+        return value
+    return None
+
+
 def heating_complaint(value: str) -> bool:
     """난방 불편만 말한 경우. 온수 등 다른 증상이나 부정·정정이 붙으면 합치지 않는다."""
-    compact = re.sub(r"\s+", "", value).rstrip(".!?。！？")
+    compact = re.sub(r"\s+", "", GREETING.sub("", value.strip())).rstrip(".!?。！？")
     return bool(
         re.fullmatch(
             r"(?:집안?|방안?|거실|실내)(?:이|가|은|는)?(?:좀|조금|너무|계속|많이)?"
