@@ -499,3 +499,61 @@ def test_schedule_reply_is_not_repeated_word_for_word(previous, answer):
     result = run(req, FakeProvider(work_category="REPAIR"))
     assert result.nextAction.action == "CHECK_SCHEDULE"
     assert result.reply.content == SCHEDULE_REPEAT_REPLY
+
+
+def _spring_ask_counts(results):
+    """Spring처럼 적용된 질문 판단의 대상 항목을 세고 최초 질문 하나를 뺀다."""
+    counts = {}
+    for result in results:
+        if result.nextAction.action in {"ASK_MORE_INFO", "REQUEST_IMAGE"}:
+            for key in result.nextAction.targetFieldKeys:
+                counts[key] = counts.get(key, 0) + 1
+    return {key: sent - 1 for key, sent in counts.items()}
+
+
+def test_same_photo_alone_again_and_again_reaches_the_question_limit():
+    """QA: 같은 보일러 사진만 계속 보내면 같은 질문을 끝없이 되풀이했다."""
+    turns = [("AI", GREETING)]
+    results = []
+    for photo_id in range(1, 7):
+        turns.append(("CUSTOMER", ""))
+        message_id = 100 + len(turns) - 1
+        photos = [
+            Photo(photoId=n, messageId=100 + 2 * n - 1, imageUrl="https://example.org/photo")
+            for n in range(1, photo_id + 1)
+        ]
+        req = chat(
+            *turns,
+            ask_counts=_spring_ask_counts(results),
+            categories=("REPAIR",),
+            photos=photos,
+        )
+        req.fields = []
+        req.processedPhotoIds = list(range(1, photo_id))
+        assert req.photos[-1].messageId == message_id
+        result = run(req, FakeProvider(work_category=None))
+        results.append(result)
+        if result.nextAction.action != "ASK_MORE_INFO":
+            break
+        turns.append(("AI", result.reply.content))
+    questions = [r.reply.content.rsplit("\n\n", 1)[-1] for r in results]
+    assert results[-1].nextAction.action == "ESCALATE_TO_OWNER"
+    assert len(results) <= 5
+    # 같은 질문을 그대로 되풀이하는 것은 한 번까지만이다.
+    assert all(a != b for a, b in zip(questions, questions[2:], strict=False))
+
+
+def test_photo_alone_after_a_question_still_repeats_it_once():
+    req = chat(
+        ("AI", GREETING),
+        ("CUSTOMER", "보일러가 이상해요"),
+        ("AI", "난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?"),
+        ("CUSTOMER", ""),
+        categories=("REPAIR",),
+        ask_counts={"symptom": 0},
+        photos=[Photo(photoId=56, messageId=103, imageUrl="https://example.org/photo")],
+    )
+    req.fields = []
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.targetFieldKeys == []
+    assert result.reply.content.endswith("어떤 부분이 작동하지 않는지 알려주실 수 있을까요?")
