@@ -8,9 +8,12 @@ _TARGET_STATE = re.compile(
     r"(?:온수|따뜻한물|뜨거운물|더운물|난방|방바닥|바닥|전원|점화|차단기|압력)"
     r"(?:이|가|은|는|도|만|쪽|상태|에서|의)*"
     r"(?:전혀|계속|자꾸|갑자기|아예|잘|가끔|너무|거의|완전히|제대로|정상적으로)*"
-    r"(?:안(?:나[오와옴옵온]|돼|되|된|됩|됨|켜|들어|붙|돌|올라|내려)|"
+    r"(?:안(?:나[오와옴옵온]|돼|되|된|됩|됨|켜|들어|붙|돌|올라|내려|"
+    # 12/17 QA: '온수가 안 뜨거워요'. 뒤의 부정을 읽도록 활용 어미까지 포함한다.
+    r"뜨거(?:워|운|움|웠)?|뜨겁|따뜻(?:해|한|함|했)?)|"
     r"(?:나오|켜지|들어오|작동하|점화되|올라가|내려가)지않|"
-    r"불작동|불량|불규칙|불충분|먹통|끊|차갑|차가워|미지근|뜨겁|약해|약함|낮아|낮음|높아|높음|떨어|멈|꺼)"
+    r"불작동|불량|불규칙|불충분|먹통|끊|차갑|차가[워운움웠]|미지근|뜨겁|약해|약함|낮아|낮음|"
+    r"높아|높음|떨어|멈|꺼)"
 )
 # 방을 언급한 것만으로는 증상을 확정하지 않고, 따뜻해지지 않는 상태까지 요구한다.
 _ROOM_TEMPERATURE = re.compile(
@@ -43,8 +46,16 @@ _OBSERVABLE = re.compile(
     r"(?:나|남|있|심|발생|보)|"
     r"물(?:이|가)?(?:새(?:요|어|는|고)|샘(?=$|이|가|은|는|인))|"
     r"보일러(?:가|는|도)?(?:안켜|켜지지않)|"
-    r"(?:차가운|미지근한)물(?:이|만|도|가)?나|"
-    r"(?:에러|오류)(?:코드)?(?:가|이|는)?(?:[a-z]?\d+|표시|떠|발생)"
+    r"(?:차가운|미지근한|찬)물(?:이|만|도|가)?나|"
+    r"(?:에러|오류)(?:코드)?(?:가|이|는)?(?:[a-z]?\d+|표시|떠|발생)|"
+    # 12/17 QA: 고객 말이나 그 요약에서 놓친 관찰 상태들.
+    r"(?:뜨겁|뜨거웠|따뜻하|따뜻했)다가?(?:금방|곧|바로|갑자기|점점|이내|다시)*"
+    r"(?:차가워|차갑|식|미지근|찬물)|"
+    r"(?:(?:켜졌|켜지)다가?(?:꺼졌|꺼지)|(?:꺼졌|꺼지)다가?(?:켜졌|켜지))"
+    r"(?:다(?:를|가)?(?:계속|자꾸)*(?:반복|하))?|"
+    r"보일러(?:가|는|도)?(?:계속|자꾸|갑자기|저절로)*(?:꺼져|꺼졌|꺼짐|멈춰|멈췄|멈춤|안돌)|"
+    r"(?:배관|수도관?|파이프|보일러|계량기)(?:이|가|은|는|도)?(?:꽁꽁)?얼(?:어|었|음|은)|"
+    r"그을(?:려|렸|림|음|었)"
 )
 # 배관·파이프 소음의 현재 진술만 보완한다. 부정·질문·인용·과거 보고는 포함하지 않는다.
 _PIPE_NOISE_REPORT = re.compile(
@@ -53,6 +64,23 @@ _PIPE_NOISE_REPORT = re.compile(
     r"(?:좀|조금|계속|자꾸|가끔|크게|심하게)*"
     r"(?:나(?:요|네요|는데요|고있어요|는것같아요|는거같아요)?|납니다|들려요|들립니다)"
 )
+# 12/17 QA: 보일러 소음도 파이프 소음처럼 지금 나는 소리만 받는다. 질문·가정·과거·인용·
+# 다른 기기의 소리는 제외한다. 소리를 흉내 낸 요약('우웅하는 소리')도 받는다.
+_BOILER_NOISE_REPORT = re.compile(
+    r"(?P<boiler>보일러(?:에서|에서는|쪽에서|안에서)?)?"
+    r"(?P<mimic>[가-힣]{1,6}(?:하는|거리는|대는))?(?:이상한|시끄러운|큰)?(?:소리|소음)"
+    r"(?P<report>(?:가|이|는|도)?(?:좀|조금|계속|자꾸|가끔|크게|심하게)*"
+    r"(?:나(?:요|네요|는데요|고있어요)?|납니다|들려요|들립니다))?"
+)
+
+
+def boiler_noise_report(value: str) -> bool:
+    compact = re.sub(r"\s+", "", value).rstrip(".!~。！")
+    match = _BOILER_NOISE_REPORT.fullmatch(compact)
+    # 소리를 흉내 냈거나, 보일러에서 지금 난다고 말한 경우만 받는다.
+    return bool(match and (match["mimic"] or (match["boiler"] and match["report"])))
+
+
 # 고장 상태를 찾았어도 바로 뒤에서 부정하거나 모른다고 하면 확인 근거가 아니다.
 _UNASSERTED_STATE = re.compile(
     r"^(?:(?:이|가|은|는|도)?아[니닌님닙]|"
@@ -154,12 +182,22 @@ def pipe_noise_target(value: str) -> str | None:
 
 def is_specific_symptom(value: str) -> bool:
     compact = re.sub(r"\s+", "", value).lower()
-    return pipe_noise_target(value) is not None or any(
-        not _UNASSERTED_STATE.match(clause[match.end() :])
-        for clause in re.split(r"[.!?。！？,，;；\n]+", compact)
-        if clause
-        for pattern in (_TARGET_STATE, _ROOM_TEMPERATURE, _OVERHEAT, _DISPLAY_STATE, _OBSERVABLE)
-        for match in pattern.finditer(clause)
+    return (
+        pipe_noise_target(value) is not None
+        or boiler_noise_report(value)
+        or any(
+            not _UNASSERTED_STATE.match(clause[match.end() :])
+            for clause in re.split(r"[.!?。！？,，;；\n]+", compact)
+            if clause
+            for pattern in (
+                _TARGET_STATE,
+                _ROOM_TEMPERATURE,
+                _OVERHEAT,
+                _DISPLAY_STATE,
+                _OBSERVABLE,
+            )
+            for match in pattern.finditer(clause)
+        )
     )
 
 
