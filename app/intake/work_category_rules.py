@@ -491,3 +491,27 @@ def normalize_work_category(
         if unit:
             return category
     return CategoryDecision(value=None, status="UNCONFIRMED")
+
+
+# 12/17 QA: 고장 수리가 아닌 작업 요청. 부품 교체는 수리라서 제외한다.
+_NON_REPAIR_WISH = (
+    r"(?:하고싶|하고파|하려|할래|할게|해주|해줘|해줄|받고싶|받으려|가능|할수있|되나|될까|"
+    r"문의|원해|원합|알아보)"
+)
+_NON_REPAIR_WORK = re.compile(
+    r"(?:교체|새로바꾸|새걸로바꾸|설치|청소)(?:를|을|도|만)?"
+    + _NON_REPAIR_WISH
+    + r"|바꾸(?:고싶|고파|려)|바꿔(?:주|줘|줄)"
+    + r"|(?:옮겨|이전)(?:서)?(?:달|설치|해)?(?:주|줘|줄|수있|하고싶|하려|할래|가능|되나|될까|문의)"
+)
+_NOT_WISH = re.compile(r"^(?:진|지는|지)?않|^(?:지|진)?마")
+
+
+def requests_non_repair_work(text: str) -> bool:
+    """교체·설치·이전 설치·청소를 지금 원하는 말인지. 부정·부품 교체는 제외한다."""
+    compact = re.sub(r"\s+", "", text)
+    if _has_target(_PART_REPLACEMENT, compact):
+        return False
+    return any(
+        not _NOT_WISH.match(compact[match.end() :]) for match in _NON_REPAIR_WORK.finditer(compact)
+    )

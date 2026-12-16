@@ -35,6 +35,29 @@ PHOTO_QUESTION = re.compile(
 GENERAL_REASK = (
     "지금 보일러에 어떤 문제가 있는지, 또는 어떤 도움을 받고 싶으신지 한 번만 더 알려 주시겠어요?"
 )
+# 12/17 QA: 접수를 그만두겠다는 말에 증상을 계속 묻지 않고, 예약이 잡히지 않는다고 알려 준다.
+QUIT_REPLY = (
+    "알겠어요. 접수는 여기서 멈출게요. 연락처와 주소를 남기지 않으시면 방문 예약은 잡히지 않아요. "
+    "다시 필요하시면 언제든 이 채팅에 말씀해 주세요."
+)
+THANKS_REPLY = "도움이 되었다니 다행이에요."
+CONTACT_IN_CHAT_REPLY = (
+    "연락처와 주소는 채팅 말고 접수 화면에 남겨 주세요. 그래야 방문 가능한 시간을 고를 수 있어요."
+)
+_QUIT = re.compile(
+    r"(?:아|어|음|에이|그냥|이제|그럼|됐어요|됐습니다|됐고|괜찮아요)*"
+    r"(?:접수|상담|예약|신청|문의)?(?:은|는|을|를|도)?"
+    r"(?:취소(?:할게요|할래요|해주세요|해줘|하고싶어요|합니다|할게)|"
+    r"안할(?:래요|게요|래|게|께요)|그만(?:할게요|할래요|둘게요|하겠습니다)|"
+    r"됐어요|됐습니다|필요없어요|필요없습니다)"
+)
+_THANKS = re.compile(
+    r"(?:네|넵|예|아|오|와|넹)?(?:정말|너무|진짜|친절하게)?"
+    r"(?:감사(?:합니다|해요|드려요|드립니다|요)?|고맙(?:습니다|네요)|고마워요?|"
+    r"수고(?:하세요|하셨어요|많으세요|많으십니다))"
+)
+_PHONE = re.compile(r"01[016789]-?\d{3,4}-?\d{4}")
+_ADDRESS = re.compile(r"[가-힣]+(?:시|구|군)\s*[가-힣0-9]+(?:동|로|길|읍|면|리)\s*\d")
 UNCLEAR_ESCALATION_REPLY = (
     "글로 설명하기 어려우시면 사장님이 직접 확인해 드릴게요. "
     "지금까지 남겨 주신 내용은 사장님께 전달했어요."
@@ -107,6 +130,17 @@ def intake_help(
     last = previous.content if previous and previous.sender == "AI" else ""
     if is_cost_question(text):
         return "정확한 비용은 사장님이 보일러 상태와 필요한 작업을 확인한 뒤 안내해 드려요."
+    # 네/아니요를 묻는 제안 뒤의 '안 할래요'는 제안 거절이므로 기존 흐름에서 판단한다.
+    if (
+        _QUIT.fullmatch(re.sub(r"[~!.?？^ㅠㅜ]+$", "", compact))
+        and not is_repair_suggestion(last)
+        and not is_inspection_suggestion(last)
+    ):
+        return QUIT_REPLY
+    if schedule_ready and _THANKS.fullmatch(re.sub(r"[~!.?？^ㅎㅋ♡❤😊🙏]+$", "", compact)):
+        return THANKS_REPLY
+    if schedule_ready and (_PHONE.search(compact) or _ADDRESS.search(text)):
+        return CONTACT_IN_CHAT_REPLY
     if (
         not schedule_ready
         and re.fullmatch(
