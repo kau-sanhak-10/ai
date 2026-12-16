@@ -8,7 +8,9 @@ import re
 from app.intake.vision_rules import ERROR, MODEL_LABEL, extract, known_makers, probability, require
 
 NEGATIVE = re.compile(
-    r"가스\s*계량기|수도\s*계량기|GAS\s+METER|WATER\s+METER|에어컨|AIR\s+CONDITIONER", re.I
+    r"가스\s*계량기|수도\s*계량기|GAS\s+METER|WATER\s+METER|에어컨|AIR\s+CONDITIONER"
+    r"|온수\s*매트|대성\s*히트\s*(?:펌프|에너시스)|DAESUNG\s*HEAT\s*(?:PUMP|ENER\s*SYS)",
+    re.I,
 )
 THERMOSTAT = re.compile(
     r"THERMOSTAT|ROOM\s+CONTROLLER|실내\s*(?:온도)?\s*조절기|실내온도조절", re.I

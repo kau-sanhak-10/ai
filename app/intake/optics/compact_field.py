@@ -182,6 +182,7 @@ def _read_compact_field(
         verbose=False,
     )[0]
     selected = _select_field(vision, vision._detections(output, *panel.size))
+    del output
     if selected is None:
         return None, "field_unusable"
     field, caption, value = selected

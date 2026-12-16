@@ -26,7 +26,7 @@ router = APIRouter(prefix="/internal/v1", tags=["internal-ai"])
 
 
 async def _analyze(
-    payload: AnalyzeRequest, *, progress: AnalysisProgress | None = None
+    payload: AnalyzeRequest, *, progress: AnalysisProgress | None = None, photo_worker=None
 ) -> AnalyzeResult:
     settings = get_settings()
     if progress is None:
@@ -50,7 +50,7 @@ async def _analyze(
         provider = BedrockExtractionProvider(
             settings.bedrock_model_id.strip(),
             timeout_seconds=settings.intake_timeout_seconds,
-            photo_analyzer=partial(analyze_photo, settings=settings)
+            photo_analyzer=partial(analyze_photo, settings=settings, worker=photo_worker)
             if settings.photo_s3_bucket
             else None,
         )
@@ -143,7 +143,9 @@ async def analyze_inquiry(
         raise BusinessException(ErrorCode.INVALID_INPUT) from exc
     try:
         async with asyncio.timeout(settings.intake_timeout_seconds):
-            result = await _analyze(body, progress=progress)
+            result = await _analyze(
+                body, progress=progress, photo_worker=getattr(request.state, "photo_worker", None)
+            )
     except TimeoutError as exc:
         raise BusinessException(ErrorCode.AI_MODEL_TIMEOUT) from exc
     return ApiResponse[AnalyzeResult].ok(result)

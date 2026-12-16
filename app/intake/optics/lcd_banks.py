@@ -27,10 +27,10 @@ def native_bounds(box, fit, size):
 
 
 def decode_bank_crops(recognizer, crops):
-    from .glyph_ocr import OCR_CONFIDENCE
+    from .glyph_ocr import OCR_CONFIDENCE, fit_glyph
 
     data = recognizer.predict(
-        input=[rgb[:, :, ::-1].copy() for rgb in crops], batch_size=len(crops)
+        input=[fit_glyph(rgb[:, :, ::-1].copy()) for rgb in crops], batch_size=len(crops)
     )
     if not isinstance(data, list) or len(data) != len(crops):
         return None

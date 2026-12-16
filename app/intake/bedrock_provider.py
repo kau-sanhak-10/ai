@@ -1,10 +1,12 @@
 """Bedrock Converse 기반 Claude 어댑터. AWS 인증·리전은 SDK 기본 설정을 따른다."""
 
+import asyncio
 import logging
 import time
 from collections.abc import Callable
 from contextlib import closing
 from functools import partial
+from threading import Event
 
 import anyio
 import boto3.session
@@ -12,6 +14,7 @@ from botocore.config import Config
 
 from app.common.errors import BusinessException, ErrorCode
 from app.intake.contracts import Photo, PhotoGuidance, Understanding
+from app.intake.photo_vision import PHOTO_INPUT
 from app.intake.providers import ModelOutput, StructuredExtractionProvider
 
 TOOL_NAME = "submit_extraction"
@@ -33,9 +36,10 @@ class BedrockExtractionProvider(StructuredExtractionProvider):
         self.model_calls = 0
         self.usage_reported_calls = 0
         self._deadline = time.monotonic() + timeout_seconds
+        self._photo_reserve = min(1.0, timeout_seconds / 4)
 
-    def _remaining(self) -> float:
-        remaining = self._deadline - time.monotonic()
+    def _remaining(self, reserve: float = 0.0) -> float:
+        remaining = self._deadline - time.monotonic() - reserve
         if remaining <= 0:
             raise TimeoutError("AI 분석 시간 예산을 소진했습니다")
         return remaining
@@ -43,16 +47,22 @@ class BedrockExtractionProvider(StructuredExtractionProvider):
     def analyze_image(self, photo: Photo) -> Understanding | None:
         if self._photo_analyzer is None:
             return None
-        return self._photo_analyzer(photo, self._remaining)
+        return self._photo_analyzer(photo, partial(self._remaining, self._photo_reserve))
 
     async def aanalyze_image(self, photo: Photo) -> Understanding | None:
         if self._photo_analyzer is None:
             return None
-        # 사진 판독에만 제한을 둬서 텍스트 판단과 답변을 마칠 시간을 남긴다.
+        stopped = Event()
+
+        def remaining() -> float:
+            if stopped.is_set():
+                raise TimeoutError("종료된 요청의 사진 판독을 중단합니다")
+            return self._remaining(self._photo_reserve)
+
         try:
-            with anyio.fail_after(max(0, self._remaining() - min(1, self.timeout_seconds / 4))):
-                return await anyio.to_thread.run_sync(
-                    self.analyze_image, photo, abandon_on_cancel=True
+            async with asyncio.timeout(remaining()):
+                return await asyncio.get_running_loop().run_in_executor(
+                    PHOTO_INPUT, self._photo_analyzer, photo, remaining
                 )
         except Exception as exc:
             if isinstance(exc, BusinessException) and exc.error_code == ErrorCode.INVALID_INPUT:
@@ -63,6 +73,9 @@ class BedrockExtractionProvider(StructuredExtractionProvider):
                     photoId=photo.photoId, target="UNKNOWN", reason="ANALYSIS_FAILED"
                 )
             )
+        finally:
+            # In-flight native inference can stop only at the next deadline check.
+            stopped.set()
 
     def _invoke(self, instructions: str, content: list[dict]) -> dict:
         if any(entry["type"] != "input_text" for entry in content):

@@ -15,6 +15,7 @@ from app.intake.contracts import (
     CategoryDecision,
     Evidence,
     Message,
+    Photo,
     RawObservation,
     Safety,
     Understanding,
@@ -220,6 +221,120 @@ def test_async_service_analyzes_only_new_photo_and_returns_grounded_facts(monkey
     assert analyze_photo.await_args.args[0].photoId == 57
     assert client.converse.call_count == 1
     assert client.close.call_count == 1
+
+
+@pytest.mark.parametrize("same_turn", [True, False])
+def test_transient_failure_does_not_consume_photo_or_drop_success(monkeypatch, same_turn):
+    monkeypatch.setenv("INTERNAL_KEY", "unit-test")
+    monkeypatch.setenv("BEDROCK_MODEL_ID", "unit-test-model")
+    calls = []
+
+    def analyze(photo, remaining):
+        calls.append((photo.photoId, remaining()))
+        if photo.photoId == 56:
+            raise TimeoutError
+        return Understanding(
+            observations=[
+                RawObservation(
+                    fieldKey="error_code",
+                    value="E495",
+                    source="PHOTO",
+                    evidence=Evidence(photoId=57),
+                )
+            ]
+        )
+
+    req = payload(
+        photos=[
+            {"photoId": 56, "messageId": 900, "imageUrl": "https://example.org/a"},
+            {
+                "photoId": 57,
+                "messageId": 900 if same_turn else 901,
+                "imageUrl": "https://example.org/b",
+            },
+        ]
+    )
+    req.messages[0].content = ""
+    if not same_turn:
+        req.messages.append(req.messages[0].model_copy(update={"messageId": 901}))
+    provider = BedrockExtractionProvider("local", photo_analyzer=analyze)
+    with patch("app.api.inquiries.BedrockExtractionProvider", return_value=provider):
+        response = TestClient(create_app()).post(
+            "/internal/v1/inquiries/analyze",
+            json=req.model_dump(mode="json"),
+            headers={"X-Internal-Key": "unit-test"},
+        )
+    assert response.status_code == 200
+    result = response.json()["result"]
+    assert [p for p, _ in calls] == ([56, 57] if same_turn else [57, 56])
+    assert all(0 < remaining <= 24 for _, remaining in calls)
+    assert result["analyzedPhotoIds"] == [57]
+    assert result["photoGuidance"] == [
+        {"photoId": 56, "reason": "ANALYSIS_FAILED", "target": "UNKNOWN"}
+    ]
+    fact = next(f for f in result["facts"] if f["fieldKey"] == "error_code")
+    assert fact["value"] == "E495" and fact["evidence"]["photoId"] == 57
+
+
+def test_overlapping_downloads_do_not_decode_cancelled_photos(monkeypatch):
+    from functools import partial
+
+    from app.intake import photo_vision
+
+    started, fetched, release = threading.Event(), threading.Event(), threading.Event()
+    decoded = []
+    settings = Settings(
+        _env_file=None, photo_s3_bucket="unit-test", photo_yolo_model="y", photo_ocr_models_dir="o"
+    )
+
+    def download(url, *_):
+        if url.endswith("/2"):
+            fetched.set()
+        return url[-1].encode()
+
+    def decode(data):
+        decoded.append(data)
+        if data == b"1":
+            started.set()
+            assert release.wait(5)
+        return None
+
+    monkeypatch.setattr(photo_vision, "fetch_photo", download)
+    monkeypatch.setattr(photo_vision, "decode_photo", decode)
+    read = partial(photo_vision.analyze_photo, settings=settings)
+
+    async def check():
+        def submit(i):
+            provider = BedrockExtractionProvider("local", photo_analyzer=read)
+            photo = Photo(photoId=i, messageId=1, imageUrl=f"https://example.org/{i}")
+            return asyncio.create_task(provider.aanalyze_image(photo))
+
+        first = submit(1)
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            second = submit(2)
+            assert await asyncio.to_thread(fetched.wait, 2)
+            second.cancel()
+            first.cancel()
+            await asyncio.gather(first, second, return_exceptions=True)
+        finally:
+            release.set()
+        result = await submit(3)
+        assert result.photoGuidance.photoId == 3
+        assert result.photoGuidance.reason == "FILE_UNREADABLE"
+
+    asyncio.run(check())
+    assert decoded == [b"1", b"3"]
+
+
+def test_reply_reserve_does_not_start_another_photo():
+    calls = []
+    provider = BedrockExtractionProvider("local", photo_analyzer=lambda p, _: calls.append(p))
+    provider._deadline = time.monotonic() + 0.5
+    photo = Photo(photoId=1, messageId=1, imageUrl="https://example.org/a")
+    result = asyncio.run(provider.aanalyze_image(photo))
+    assert result.photoGuidance.reason == "ANALYSIS_FAILED"
+    assert calls == []
 
 
 def test_text_and_new_photo_start_before_either_finishes(monkeypatch):

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from app.intake.contracts import PhotoGuidance
 from app.intake.graph import GUIDE_ALREADY_SENT_REPLY
 from app.intake.manual_guide import (
     ASK_OWNER,
@@ -329,6 +330,106 @@ def test_side_question_without_manual_still_says_no_evidence():
     result = run(req, FakeProvider())
     assert result.nextAction.action == "ANSWER_SIDE_QUESTION"
     assert "근거가 없어" in result.reply.content
+
+
+class BlurryDisplay(FakeProvider):
+    def analyze_image(self, photo):
+        result = super().analyze_image(photo)
+        result.photoGuidance = PhotoGuidance(
+            photoId=photo.photoId, target="DISPLAY", reason="UNREADABLE"
+        )
+        return result
+
+
+@pytest.mark.parametrize("saved_code", [True, False])
+def test_unreadable_display_does_not_answer_from_old_code_or_symptom(saved_code):
+    req = navien_e003(
+        messages=_messages(("CUSTOMER", ""), ("CUSTOMER", "사진에 나온 오류코드가 무슨 뜻인가요?")),
+        photos=[{"photoId": 44, "messageId": 1, "imageUrl": "https://example.org/photo"}],
+    )
+    if not saved_code:
+        req.fields.pop()
+    result = run(req, BlurryDisplay())
+    assert result.nextAction.action == "ANSWER_SIDE_QUESTION"
+    assert "오류코드를 확인하지 못했어요" in result.reply.content
+    assert result.interpretations == []
+    assert not any(f.fieldKey == "error_code" for f in result.facts)
+
+
+def test_photo_followed_by_text_keeps_feedback_until_an_answer():
+    req = navien_e003(
+        messages=_messages(("CUSTOMER", ""), ("CUSTOMER", "난방이 안 돼요")),
+        photos=[{"photoId": 44, "messageId": 1, "imageUrl": "https://example.org/photo"}],
+    )
+    result = run(req, BlurryDisplay())
+    assert "조절기 표시창" in result.reply.content
+    assert result.interpretations == []
+    req = navien_e003(
+        messages=_messages(
+            ("CUSTOMER", ""), ("AI", result.reply.content), ("CUSTOMER", "E003 무슨 뜻이에요?")
+        ),
+        photos=req.photos,
+    )
+    assert "불착화" in run(req, BlurryDisplay()).reply.content
+
+
+def test_new_confirmed_code_overrides_missing_detail_on_display():
+    req = navien_e003(
+        messages=_messages(("CUSTOMER", "E003 무슨 뜻이에요?")),
+        photos=[{"photoId": 44, "messageId": 1, "imageUrl": "https://example.org/photo"}],
+    )
+    code = {
+        "fieldKey": "error_code",
+        "value": "E003",
+        "source": "CUSTOMER",
+        "evidence": {"messageId": 1},
+    }
+    assert "불착화" in run(req, BlurryDisplay(text_facts=[code])).reply.content
+
+
+def test_matching_photo_code_is_shown_even_when_already_saved():
+    req = navien_e003(
+        messages=_messages(("CUSTOMER", ""), ("CUSTOMER", "수리 부탁해요")),
+        photos=[{"photoId": 44, "messageId": 1, "imageUrl": "https://example.org/photo"}],
+    )
+    req.fields[-1].value = "e003"
+    code = {
+        "fieldKey": "error_code",
+        "value": "E003",
+        "source": "PHOTO",
+        "evidence": {"photoId": 44},
+    }
+    result = run(req, FakeProvider(image_facts=[code, code]))
+    assert result.reply.content.count("오류코드: E003") == 1
+    assert "사진에서 읽은 정보가 없어요" not in result.reply.content
+    assert not any(f.fieldKey == "error_code" for f in result.facts)
+
+
+def test_failed_photo_does_not_get_an_old_explanation():
+    req = navien_e003(
+        messages=_messages(("CUSTOMER", "이 사진에 나온 숫자가 무슨 뜻인가요?")),
+        photos=[{"photoId": 44, "messageId": 1, "imageUrl": "https://example.org/photo"}],
+    )
+    result = run(req, FakeProvider())
+    assert "오류코드를 확인하지 못했어요" in result.reply.content
+    assert not result.interpretations
+
+
+def test_conflicting_photo_is_not_described_as_empty():
+    req = navien_e003(
+        messages=_messages(("CUSTOMER", "수리 부탁해요")),
+        photos=[{"photoId": 44, "messageId": 1, "imageUrl": "https://example.org/photo"}],
+    )
+    code = {
+        "fieldKey": "error_code",
+        "value": "E110",
+        "source": "PHOTO",
+        "evidence": {"photoId": 44},
+    }
+    result = run(req, FakeProvider(image_facts=[code]))
+    assert result.conflicts and not result.interpretations
+    assert "오류코드가 서로 달라요" in result.reply.content
+    assert "읽은 정보가 없어요" not in result.reply.content
 
 
 def test_removed_section_drops_its_manual_source():

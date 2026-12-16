@@ -8,11 +8,12 @@ from pathlib import Path
 from PIL import Image
 
 MANIFEST_SHA256 = "0b0561c5f032cd4b2bf0546646a25a831d260692878837a644a912ba08183d0b"
+FUSED_MANIFEST_SHA256 = "1b5f7beeea9da2de2fc7ef91597070eb99ac33d252240de5363cd21fce50862b"
 
 
 def verify_assets(root: Path):
     manifest = (root / "sha256.json").read_bytes()
-    if hashlib.sha256(manifest).hexdigest() != MANIFEST_SHA256:
+    if hashlib.sha256(manifest).hexdigest() not in (MANIFEST_SHA256, FUSED_MANIFEST_SHA256):
         raise ValueError("일로 사진 모델 목록이 현재 서버 버전과 다릅니다")
     for name, expected in json.loads(manifest).items():
         with (root / name).open("rb") as source:
@@ -47,15 +48,17 @@ def _panel_batch(read, sampler):
 
 
 @lru_cache(maxsize=1)
-def load(root: Path):
+def load(root: Path, lcd_dir: Path | None = None):
     verify_assets(root)
     import torch
 
     # No per-shape profiling graphs on the memory-limited CPU worker.
     with torch.jit.optimized_execution(False):
-        read = _build_reader(root)
+        read = _build_reader(root, lcd_dir)
 
     def analyze(image, photo_id, remaining):
+        if torch.get_num_threads() != 1:
+            torch.set_num_threads(1)
         import gc
 
         try:
@@ -68,7 +71,7 @@ def load(root: Path):
     return analyze
 
 
-def _build_reader(root: Path):
+def _build_reader(root: Path, lcd_dir: Path | None = None):
     import numpy as np
     from paddleocr import TextRecognition
 
@@ -78,6 +81,7 @@ def _build_reader(root: Path):
     from .compact_field import install_compact_field
     from .controller_route import install_controller_route
     from .glyph_ocr import load_glyph_ocr
+    from .lcd import compensate_dim, load_lcd, read_panel, unsafe_fallback
     from .lcd_banks import install_bank_glyph
     from .learned_display import load_display_locator, load_display_reader
     from .left_lamp import install_left_lamp
@@ -180,6 +184,10 @@ def _build_reader(root: Path):
         dual_temperatures=True,
     )
     install_scope_output(vision, native_recheck=True)
+    if lcd_dir:
+        from .value_span import isolated_recognizer
+
+        vision.caption_value_reader = isolated_recognizer(root / "caption_value_ocr")
     vision._bounded_panel = _panel_batch(vision._bounded_panel, rec.batch_sampler)
     state = load_display_reader(weight("state"))
     display = load_display_locator(weight("display"))
@@ -193,8 +201,18 @@ def _build_reader(root: Path):
     for locator in (panel, row):
         vision._nameplate_detections(blank, locator)
     vision.extract_pixels(blank, detector, reader, lambda: None, 1)
+    lcd = load_lcd(lcd_dir) if lcd_dir else None
 
     def analyze(image, photo_id, remaining):
+        adjusted = False
+        if lcd:
+            scene = compensate_dim(image)
+            adjusted = scene is not image
+            candidate = read_panel(vision, scene, reader, remaining, lcd, display, original=image)
+            del scene
+            if candidate is not None:
+                remaining()
+                return vision.photo_observations(candidate, photo_id)
         result = vision.extract_pixels(
             image,
             detector,
@@ -208,6 +226,19 @@ def _build_reader(root: Path):
             nameplate_inner_locator=row,
         )
         remaining()
+        # A fallback must not turn an unmarked room temperature into a fault.
+        if lcd and result["photo_type"] == "CONTROLLER":
+            if adjusted:
+                result = {**result, "controller_model": None}
+            code = result.get("error_code") or ""
+            marker = str(result.get("display_text") or "").upper()
+            if unsafe_fallback(code, marker):
+                result = {
+                    **result,
+                    "error_code": None,
+                    "guidance": result.get("guidance")
+                    or {"target": "DISPLAY", "reason": "UNREADABLE"},
+                }
         return vision.photo_observations(result, photo_id)
 
     return analyze

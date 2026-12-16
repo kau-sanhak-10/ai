@@ -341,6 +341,7 @@ def test_photo_feedback_never_adds_an_untracked_retake_request(count, confirmed)
     assert result.nextAction.targetFieldKeys == ([] if confirmed else ["symptom"])
     assert "다시 보낼" not in result.reply.content
     assert "찍어 주세요" not in result.reply.content
+    assert "사진도 함께 보내주세요" not in result.reply.content
     assert "글자가 작아" in result.reply.content
 
 

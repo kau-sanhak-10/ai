@@ -184,6 +184,47 @@ def _same_nameplate_value(tokens, raw, value_box):
     )
 
 
+def _verify_merged_row(tokens, caption, value_box, chip, reader, alternate):
+    from .families import family_for, normalize, table
+    from .value_span import recognize_two_views
+
+    # Accept a caption typo only if the printed suffix agrees with both
+    # independent recognizers at native and enlarged size.
+    rows = [
+        normalize(t["text"])
+        for t in tokens
+        if t["complete"]
+        and t["score"] >= 0.9
+        and _nameplate_overlap(t["bbox"], caption)
+        and _nameplate_overlap(t["bbox"], value_box)
+    ]
+    if len(rows) != 1 or not re.match(r"[I|]?모[델멜]명:", rows[0]):
+        return None
+    primary = recognize_two_views(reader, chip, min_score=0.93)
+    if not primary:
+        return None
+    name = normalize(primary[0])
+    printed = rows[0].split(":", 1)[1]
+    if not printed.replace("O", "0").endswith(name.replace("O", "0")):
+        return None
+    families = [r["supported_family"] for r in table()]
+    family = family_for(name, families)
+    if not family or family_for(printed[: -len(name)] + name, families) != family:
+        return None
+    other = recognize_two_views(reader, chip, recognizer=alternate)
+    makers = known_makers(" ".join(t["text"] for t in tokens))
+    if not other or normalize(other[0]) != name or len(makers) > 1:
+        return None
+    return dict(
+        photo_type="NAMEPLATE",
+        manufacturer=next(iter(makers), None),
+        model=primary[0],
+        controller_model=None,
+        error_code=None,
+        guidance=None,
+    )
+
+
 def _recognize_crops(recognizer, crops):
     # PaddleX changes its shared sampler when batch_size is passed explicitly.
     sampler = getattr(recognizer, "batch_sampler", None)
@@ -408,12 +449,12 @@ class PhotoReader:
         )[0]
         return self._detections(output, *image.size)
 
-    def _nameplate_detections(self, image, locator, *, inner_row=False):
+    def _nameplate_detections(self, image, locator, *, inner_row=False, imgsz=512):
         paired = inner_row and _paired_nameplate_locator(locator)
         output = locator.predict(
             source=image,
             conf=0.50,
-            imgsz=512,
+            imgsz=imgsz,
             device="cpu",
             max_det=8 if paired else 4,
             verbose=False,
@@ -491,6 +532,31 @@ class PhotoReader:
             # Measure independent boiler evidence in the unprojected context from this pass.
             _, description, _ = classify([], tokens)
             if (
+                description == "UNKNOWN"
+                and caption_box is not None
+                and row_outline is None
+                and getattr(self, "caption_value_reader", None)
+            ):
+                # The header can omit the maker. Require independent evidence of
+                # a gas boiler, not just a string resembling a supported SKU.
+                printed = "".join(t["text"].replace(" ", "") for t in tokens if t["complete"])
+                if (
+                    len(known_makers(printed)) <= 1
+                    and "연소기명" in printed
+                    and "가스온수보일" in printed
+                    and "사용가스명" in printed
+                    and "도시가스" in printed
+                    and (
+                        "급배기방식" in printed
+                        or "온수출력" in printed
+                        or (
+                            re.search(r"난방\W?온수겸용", printed)
+                            and re.search(r"[0-9]KW", printed, re.I)
+                        )
+                    )
+                ):
+                    description = "NAMEPLATE"
+            if (
                 attempt
                 or description != "UNKNOWN"
                 or known_plate
@@ -516,6 +582,20 @@ class PhotoReader:
                     caption_box, (w, h, w, h), roi[:2] * 2, crop.size * 2, strict=True
                 )
             ]
+            alternate = getattr(self, "caption_value_reader", None)
+            if (
+                alternate
+                and not anchors
+                and description == "NAMEPLATE"
+                and row_outline is None
+                and remaining
+                and (remaining() or 0) >= 3
+            ):
+                verified = _verify_merged_row(
+                    tokens, caption, value_box, value_crop, reader, alternate
+                )
+                if verified:
+                    return verified
             if (
                 len(anchors) != 1
                 or not re.search(r"모\s*델\s*명", anchors[0]["text"])
@@ -593,6 +673,50 @@ class PhotoReader:
             rows = self._nameplate_detections(panel, row_locator, inner_row=True)
             if _paired_nameplate_locator(row_locator):
                 pair = _nameplate_pair(rows, panel.size)
+                if (
+                    len(rows) == 1
+                    and rows[0]["class"] == "model_value"
+                    and getattr(self, "caption_value_reader", None)
+                    and value_reader is None
+                    and remaining
+                    and remaining() >= 11
+                ):
+                    # Re-find the missing caption, not a different row. Two OCR
+                    # readers must agree on the value independently of the header.
+                    from .partial_lcd import clipped
+                    from .plate_fields import boiler_context
+
+                    retry = self._nameplate_detections(
+                        panel, row_locator, inner_row=True, imgsz=576
+                    )
+                    match = _nameplate_pair(retry, panel.size)
+                    if not match or not _same_panel(rows[0]["bbox"], match[1]):
+                        return None
+                    caption, value = match
+                    bottom = value[3] + 2 * (value[3] - value[1])
+                    if not caption[3] <= bottom <= 0.65:
+                        return None
+                    header = clipped(panel, (0, 0, 1, bottom))
+                    header.thumbnail((800, 800))
+                    tokens = [
+                        t
+                        for t in self._ocr_tokens(header, reader)
+                        if t["complete"] and t["score"] >= 0.85
+                    ]
+                    if not boiler_context(self, tokens) or remaining() < 3:
+                        return None
+                    for token in tokens:
+                        x, y, u, v = token["bbox"]
+                        token["bbox"] = (x, y * bottom, u, v * bottom)
+                    found = _verify_merged_row(
+                        tokens,
+                        caption,
+                        value,
+                        clipped(panel, value),
+                        reader,
+                        self.caption_value_reader,
+                    )
+                    return found if found and found["manufacturer"] else None
                 if pair is None:
                     return None
                 caption, value = pair

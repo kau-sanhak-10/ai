@@ -121,6 +121,7 @@ from app.intake.work_category_rules import (
 
 UNCLEAR_REASK_REASON = "고객 답변을 이해하지 못해 앞 질문을 쉽게 다시 물음"
 PHOTO_ONLY_REASON = "사진만 보낸 경우 앞 질문 유지"
+_OPTIONAL_PHOTOS = "\n가능하시다면 보일러 본체(모델명 스티커)와 조절기 사진도 함께 보내주세요."
 GREETING_REASON = "첫 인사에 답하고 증상 안내"
 UNCLEAR_ESCALATION_REASON = "고객 답변을 두 번 연속 이해하지 못함"
 WORK_UNRESOLVED_REASON = "작업 유형을 끝내 확인할 수 없음"
@@ -520,7 +521,12 @@ def build_workflow(
         return {
             "stage": "EXTRACT",
             "observations": observations,
-            "analyzedPhotoIds": [photo_id for photo_id, raw in outputs if raw is not None],
+            "analyzedPhotoIds": [
+                photo_id
+                for photo_id, raw in outputs
+                if raw is not None
+                and not (raw.photoGuidance and raw.photoGuidance.reason == "ANALYSIS_FAILED")
+            ],
             "photoGuidance": [
                 raw.photoGuidance
                 for photo_id, raw in outputs
@@ -537,12 +543,15 @@ def build_workflow(
             [(photo.photoId, provider.analyze_image(photo)) for photo in pending_photos(state)],
         )
 
-    async def aanalyze_photos(photos: list[Photo]) -> list[tuple[int, Understanding | None]]:
-        outputs = []
-        for photo in photos:
-            raw = await cast(AsyncExtractionProvider, provider).aanalyze_image(photo)
-            outputs.append((photo.photoId, raw))
-        return outputs
+    async def aanalyze_photos(
+        photos: list[Photo], latest_id: int | None
+    ) -> list[tuple[int, Understanding | None]]:
+        # 이전 실패 사진보다 새 사진을 먼저 읽되, 근거와 충돌 판단은 원래 순서대로 한다.
+        engine = cast(AsyncExtractionProvider, provider)
+        outputs = {}
+        for photo in sorted(photos, key=lambda p: p.messageId != latest_id):
+            outputs[photo.photoId] = await engine.aanalyze_image(photo)
+        return [(p.photoId, outputs[p.photoId]) for p in photos]
 
     async def aextract_inputs(state: IntakeState) -> dict:
         known = message_update(state, Understanding())
@@ -554,7 +563,9 @@ def build_workflow(
         if not photos:
             return await aextract_message(state)
         # 사진은 함께 시작하지만 텍스트의 안전·이관 결정은 OCR을 기다리지 않는다.
-        photo_task = asyncio.create_task(aanalyze_photos(photos))
+        latest, _ = latest_customer_and_previous_reply(state["request"].messages)
+        latest_id = latest.messageId if latest else None
+        photo_task = asyncio.create_task(aanalyze_photos(photos, latest_id))
         try:
             message = await aextract_message(state)
             if skip_photo_analysis(message):
@@ -1228,6 +1239,42 @@ def build_workflow(
                 "reply": Reply(content=f"{help_reply}\n\n{resume}"),
                 "interpretations": [],
             }
+        req = state["request"]
+        turn = {
+            m.messageId: m.content
+            for m in takewhile(lambda m: m.sender == "CUSTOMER", reversed(req.messages))
+        }
+        latest_photos = {p.photoId for p in pending_photos(state) if p.messageId in turn}
+        feedback = [g for g in state.get("photoGuidance", []) if g.photoId in latest_photos]
+        # 같은 값이 DB에 있으면 새 facts에는 빠진다. 이번 대화의 실제 근거만 확인한다.
+        fields = effective_fields(state) if latest_photos else {}
+        confirmed = [
+            o
+            for o in state["observations"]
+            if o.value
+            and not o.unconfirmedReason
+            and o.fieldKey in fields
+            and o.value.strip().lower() == fields[o.fieldKey].strip().lower()
+            and (
+                o.evidence.photoId in latest_photos
+                if o.source == "PHOTO"
+                else o.evidence.messageId in turn
+            )
+        ]
+        photo_keys = {o.fieldKey for o in confirmed if o.source == "PHOTO"}
+        code_conflict = bool(latest_photos) and any(
+            c.fieldKey == "error_code" for c in state.get("conflicts", [])
+        )
+        unreadable_code = (
+            bool(latest_photos)
+            and (
+                code_conflict
+                or "model" not in photo_keys
+                or any(g.target in {"DISPLAY", "UNKNOWN"} for g in feedback)
+                or any(re.search(r"오류|에러|코드|표시창|숫자", text) for text in turn.values())
+            )
+            and not any(o.fieldKey == "error_code" for o in confirmed)
+        )
         target = action.targetFieldKeys[0] if action.targetFieldKeys else None
         labels = {
             "manufacturer": "보일러 제조사",
@@ -1323,11 +1370,11 @@ def build_workflow(
                         if state["workCategory"].value == "LEAK"
                         else (
                             "난방, 온수, 전원 중 어떤 부분이 작동하지 않는지 "
-                            "알려주실 수 있을까요?\n"
-                            "가능하시다면 보일러 본체(모델명 스티커)와 "
-                            "조절기 사진도 함께 보내주세요."
+                            "알려주실 수 있을까요?" + _OPTIONAL_PHOTOS
                         )
                     )
+            elif target == "error_code" and code_conflict:
+                content = "오류코드가 서로 달라요. 지금 표시창에 보이는 코드를 알려주시겠어요?"
             elif target:
                 content = f"{labels.get(target, target)}을(를) 확인해 주실 수 있을까요?"
             else:
@@ -1364,6 +1411,10 @@ def build_workflow(
                 content = OWNER_CHECK_REPLY
         elif action.action == "UNSERVICEABLE":
             content = "요청하신 작업은 현재 이 업체에서 제공하지 않아 접수를 진행하기 어렵습니다."
+        elif action.action == "ANSWER_SIDE_QUESTION" and code_conflict:
+            content = "오류코드가 서로 달라서 어떤 코드인지 확인하기 어려워요."
+        elif action.action == "ANSWER_SIDE_QUESTION" and unreadable_code:
+            content = "사진에서 오류코드를 확인하지 못했어요. 코드는 글로도 남길 수 있어요."
         elif action.action == "ANSWER_SIDE_QUESTION":
             hits = state.get("manualHits", [])
             if hits:
@@ -1403,62 +1454,49 @@ def build_workflow(
             content = "확인 가능한 제품별 매뉴얼 근거가 없어 단정하여 안내하기 어렵습니다."
         else:
             content = "현재 문의 내용을 확인했습니다."
-        req = state["request"]
         interpretations: list[Interpretation] = []
         if action.action == "ASK_MORE_INFO":
+            # 사진만 보낸 경우 앞 질문을 그대로 가져올 때도 촬영 안내는 반복하지 않는다.
+            if req.photos or req.processedPhotoIds:
+                content = content.removesuffix(_OPTIONAL_PHOTOS)
             latest, _ = latest_customer_and_previous_reply(req.messages)
             if latest and PHOTO_QUESTION.search(re.sub(r"\s+", "", latest.content)):
                 content = f"{PHOTO_HELP}\n\n{content}"
         # 모델·오류코드(또는 증상)가 설명서 표에 있으면
         # 증상·조치를 먼저 알려 주고 다음 질문을 잇는다.
-        guide = manual_guide_for(state)
+        guide = None if unreadable_code else manual_guide_for(state)
         if guide is not None:
             content = f"{guide.text}\n\n{content}"
             interpretations.append(guide_interpretation(guide))
         # 판독 상태만 설명한다. targetFieldKeys에 없는 재촬영 요청을 덧붙이면
         # Spring의 항목별 askCounts에 잡히지 않는 보완 질문이 생긴다.
         if action.action in {"ASK_MORE_INFO", "CHECK_SCHEDULE", "COMPLETE"}:
-            latest = next(
-                (m.messageId for m in reversed(req.messages) if m.sender == "CUSTOMER"), None
-            )
-            latest_photos = {p.photoId for p in req.photos if p.messageId == latest}
-            guidance = next(
-                (g for g in reversed(state.get("photoGuidance", [])) if g.photoId in latest_photos),
-                None,
-            )
-            if guidance:
+            if feedback:
+                guidance = feedback[-1]
                 target_label = {
-                    "LABEL": "보일러 본체의 제품 라벨",
+                    "LABEL": "보일러 본체 라벨",
                     "DISPLAY": "조절기 표시창",
                     "UNKNOWN": "제품 라벨이나 조절기 표시창",
                 }[guidance.target]
                 photo_status = {
                     "TARGET_NOT_VISIBLE": f"첨부한 사진에서 {target_label}을 확인하지 못했어요.",
-                    "SMALL_TEXT": (
-                        f"첨부한 사진은 글자가 작아 {target_label}의 일부 정보를 읽지 못했어요."
-                    ),
-                    "BLUR_LIKELY": (
-                        f"첨부한 사진에서 {target_label}의 일부 글자를 선명하게 읽지 못했어요."
-                    ),
-                    "UNREADABLE": f"첨부한 사진에서 {target_label}의 일부 정보를 읽지 못했어요.",
+                    "SMALL_TEXT": f"글자가 작아 {target_label}을 정확히 읽지 못했어요.",
+                    "BLUR_LIKELY": f"사진이 흐려 {target_label}을 정확히 읽지 못했어요.",
+                    "UNREADABLE": f"사진에서 {target_label}을 정확히 읽지 못했어요.",
                     "FILE_UNREADABLE": "첨부한 사진 파일을 읽지 못했어요.",
                     "ANALYSIS_FAILED": "사진을 분석하지 못했어요. 글로 계속 상담할 수 있어요.",
                 }[guidance.reason]
                 content = f"{photo_status}\n\n{content}"
-            readings = [
-                f"{labels[f.fieldKey]}: {f.value}"
-                for f in state["facts"]
-                if f.source == "PHOTO"
-                and f.fieldKey != "symptom"
-                and f.status == "CONFIRMED"
-                and f.value
-                and f.evidence.photoId in latest_photos
-            ]
-            if not readings and not guidance and latest_photos - set(req.processedPhotoIds):
+            readings = {
+                o.fieldKey: f"{labels[o.fieldKey]}: {o.value}"
+                for o in confirmed
+                if o.source == "PHOTO" and o.fieldKey != "symptom"
+            }
+            if not readings and not feedback and latest_photos and not state.get("conflicts"):
                 content = f"사진에서 읽은 정보가 없어요. 글로 계속 상담할 수 있어요.\n\n{content}"
             if readings:
                 # 다음 작업 질문에 대한 동의와 판독 확인을 섞지 않는다.
-                summary = "\n".join(readings)
+                summary = "\n".join(readings.values())
                 content = (
                     f"사진에서 이렇게 읽었어요.\n{summary}\n"
                     f"잘못 읽은 부분은 접수 화면에서 수정할 수 있어요.\n\n{content}"

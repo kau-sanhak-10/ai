@@ -1,19 +1,23 @@
 """S3 사진의 YOLO 영역과 한국어 OCR에서만 접수 항목을 추출한다."""
 
+import multiprocessing
 import os
 import re
+import time
 from collections.abc import Callable
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
 from functools import lru_cache
 from http.client import HTTPSConnection
 from io import BytesIO
 from pathlib import Path
-from threading import Lock
 from urllib.parse import parse_qs, urlsplit
 
 from PIL import Image, ImageFilter, ImageOps, ImageStat
+from PIL.Image import open as open_photo
 
 from app.common.errors import BusinessException, ErrorCode
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.intake.contracts import (
     Evidence,
     FieldKey,
@@ -39,16 +43,17 @@ MAKER_NAMES = {
 # 로고를 못 읽어도 조절기 모델명을 읽었으면 제조사를 채운다.
 CONTROLLER_MAKERS = (
     (re.compile(r"N?CTR-?\d"), "KITURAMI"),
-    (re.compile(r"NR-?\d"), "KD_NAVIEN"),
+    (re.compile(r"NRM?-?\d"), "KD_NAVIEN"),
     (re.compile(r"(?:DCR|DSR|DR)-?\d"), "DAESUNG"),
 )
 CLASS_ALIASES = {
     "controller": "boiler_controller",
     "nameplate": "boiler_nameplate",
 }
-# ponytail: one inference per process protects the shared CPU/memory budget.
-# Revisit with isolated workers only after measuring concurrent Dev traffic.
-_VISION_LOCK = Lock()
+# ponytail: one download can overlap inference. Only the warmed worker decodes images
+# and runs the models; both input slots stay occupied until their reads finish.
+PHOTO_INPUT = ThreadPoolExecutor(max_workers=2, thread_name_prefix="photo-input")
+PHOTO_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="photo")
 
 
 def validate_s3_photo_url(url: str, bucket: str, region: str) -> None:
@@ -104,8 +109,10 @@ def fetch_photo(url: str, bucket: str, region: str, remaining: Callable[[], floa
 
 def decode_photo(data: bytes) -> Image.Image | None:
     try:
-        with Image.open(BytesIO(data)) as original:
-            if original.format not in {"JPEG", "PNG"}:
+        # Ultralytics replaces Image.open with a HEIF retry, even for corrupt JPEGs.
+        with open_photo(BytesIO(data)) as original:
+            # Read only frame zero of phone JPEGs with an auxiliary depth/gain image.
+            if original.format not in {"JPEG", "MPO", "PNG"}:
                 raise BusinessException(ErrorCode.INVALID_INPUT)
             # 12/16: 아이폰 4800만 화소 JPEG가 화소 한도에 걸려 그 턴 분석 전체가 실패했다.
             # JPEG는 줄여서 읽을 수 있으니(최대 1/8) 줄여 읽은 크기로 한도를 본다. PNG는 그대로.
@@ -380,6 +387,7 @@ def photo_observations(result: dict, photo_id: int) -> Understanding:
             and value
             and (
                 len(value) > 60
+                or (key == "controller_model" and re.search(r"\d[Oo]\w", value))
                 or not re.search(r"[A-Za-z가-힣]", value)
                 or not re.search(r"\d", value)
                 or re.search(r"문의|고객센터|(?<![A-Z])A\s*/\s*S(?![A-Z])", value, re.I)
@@ -408,38 +416,42 @@ def photo_observations(result: dict, photo_id: int) -> Understanding:
 
 
 def analyze_photo(
-    photo: Photo, remaining: Callable[[], float], *, settings: Settings
+    photo: Photo, remaining: Callable[[], float], *, settings: Settings, worker=None
 ) -> Understanding:
     assert settings.photo_s3_bucket and settings.photo_yolo_model and settings.photo_ocr_models_dir
-    if not _VISION_LOCK.acquire(timeout=remaining()):
-        raise TimeoutError("사진 분석 대기 시간 초과")
-    try:
-        data = fetch_photo(
-            photo.imageUrl, settings.photo_s3_bucket, settings.photo_s3_region, remaining
-        )
-        image = decode_photo(data)
-        remaining()
-        if image is None:
-            return Understanding(
-                photoGuidance=PhotoGuidance(
-                    photoId=photo.photoId, target="UNKNOWN", reason="FILE_UNREADABLE"
-                )
-            )
-        if settings.photo_optics_dir:
-            from app.intake.optics import load
+    remaining()
+    data = fetch_photo(
+        photo.imageUrl, settings.photo_s3_bucket, settings.photo_s3_region, remaining
+    )
+    remaining()
+    if worker is not None:
+        return PHOTO_WORKER.submit(worker.read, data, photo.photoId, remaining).result()
+    return PHOTO_WORKER.submit(_read_photo, data, photo.photoId, settings, remaining).result()
 
-            return load(settings.photo_optics_dir)(image, photo.photoId, remaining)
-        detector, reader = _engines(
-            settings.photo_yolo_model,
-            settings.photo_yolo_prompts,
-            settings.photo_ocr_models_dir,
-            settings.photo_cpu_threads,
+
+def _read_photo(data: bytes, photo_id: int, settings: Settings, remaining: Callable[[], float]):
+    remaining()
+    image = decode_photo(data)
+    remaining()
+    if image is None:
+        return Understanding(
+            photoGuidance=PhotoGuidance(
+                photoId=photo_id, target="UNKNOWN", reason="FILE_UNREADABLE"
+            )
         )
-        result = extract_pixels(image, detector, reader, remaining, settings.photo_cpu_threads)
-        remaining()
-        return photo_observations(result, photo.photoId)
-    finally:
-        _VISION_LOCK.release()
+    if settings.photo_optics_dir:
+        from app.intake.optics import load
+
+        return load(settings.photo_optics_dir, settings.photo_lcd_dir)(image, photo_id, remaining)
+    detector, reader = _engines(
+        settings.photo_yolo_model,
+        settings.photo_yolo_prompts,
+        settings.photo_ocr_models_dir,
+        settings.photo_cpu_threads,
+    )
+    result = extract_pixels(image, detector, reader, remaining, settings.photo_cpu_threads)
+    remaining()
+    return photo_observations(result, photo_id)
 
 
 def warm_vision(settings: Settings) -> None:
@@ -447,7 +459,7 @@ def warm_vision(settings: Settings) -> None:
     if settings.photo_optics_dir:
         from app.intake.optics import load
 
-        load(settings.photo_optics_dir)
+        load(settings.photo_optics_dir, settings.photo_lcd_dir)
         return
     detector, reader = _engines(
         settings.photo_yolo_model,
@@ -462,3 +474,67 @@ def warm_vision(settings: Settings) -> None:
         lambda: None,
         settings.photo_cpu_threads,
     )
+
+
+def _warm_child(stop):
+    global _stop
+    _stop = stop
+    warm_vision(get_settings())
+
+
+def _child_read(data, photo_id, deadline):
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0 or _stop.is_set():
+            raise TimeoutError("사진 판독 요청 종료")
+        return left
+
+    try:
+        return _read_photo(data, photo_id, get_settings(), remaining)
+    except BusinessException as exc:
+        return exc.error_code
+
+
+class PhotoWorker:
+    """Run native OCR outside the API interpreter. Only PHOTO_WORKER calls read."""
+
+    def __init__(self):
+        self.ctx = multiprocessing.get_context("spawn")
+        self.pool = None
+
+    def start(self):
+        self.stop = self.ctx.Event()
+        self.pool = ProcessPoolExecutor(
+            1, mp_context=self.ctx, initializer=_warm_child, initargs=(self.stop,)
+        )
+        self.pool.submit(os.getpid).result()
+
+    def close(self):
+        if self.pool is not None:
+            self.stop.set()
+            self.pool.shutdown(cancel_futures=True)
+            self.pool = None
+
+    def read(self, data, photo_id, remaining):
+        deadline = time.monotonic() + remaining()
+        try:
+            if self.pool is None:
+                self.start()
+            remaining()
+            self.stop.clear()
+            job = self.pool.submit(_child_read, data, photo_id, deadline)
+            try:
+                while not job.done():
+                    wait([job], timeout=min(0.1, remaining()))
+            except TimeoutError:
+                self.stop.set()
+                wait([job])
+                raise
+            result = job.result()
+        except BrokenProcessPool:
+            self.close()
+            raise
+        remaining()
+        if isinstance(result, ErrorCode):
+            raise BusinessException(result)
+        return result

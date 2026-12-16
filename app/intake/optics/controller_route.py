@@ -167,6 +167,7 @@ def install_controller_route(
             def predict(self, **request):
                 output = detector.predict(**request)[0]
                 primary = original_detections(output, *image.size)
+                del output
                 primary_classes.update(row["class"] for row in primary if row["score"] >= 0.50)
                 return [
                     _ResolvedDetections(

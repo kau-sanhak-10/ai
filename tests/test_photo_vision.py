@@ -7,6 +7,8 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image, ImageOps
 
+from app.common.errors import BusinessException, ErrorCode
+from app.intake import photo_vision
 from app.intake.contracts import CategoryDecision, Message
 from app.intake.photo_vision import (
     decode_photo,
@@ -97,6 +99,16 @@ def test_jpeg_still_rejected_when_reduced_size_is_over_limit(monkeypatch):
 
     with pytest.raises(BusinessException):
         decode_photo(source.getvalue())
+
+
+def test_phone_jpeg_with_auxiliary_frame_reads_only_primary():
+    source = BytesIO()
+    Image.new("RGB", (24, 16), "white").save(
+        source, format="MPO", save_all=True, append_images=[Image.new("RGB", (8, 8), "black")]
+    )
+    result = decode_photo(source.getvalue())
+    assert result.size == (24, 16)
+    assert result.getpixel((0, 0)) == (255, 255, 255)
 
 
 def test_pillow_transparency_and_pixel_limits(monkeypatch):
@@ -337,3 +349,33 @@ def test_service_keeps_controller_model_separate_from_boiler_model(monkeypatch):
     request.photos[0].imageUrl = URL.replace(BUCKET, "different")
     invalid = client.post(path, json=request.model_dump(mode="json"), headers=headers)
     assert invalid.status_code == 400 and fetch.call_count == 2
+
+
+def test_corrupt_file_does_not_invoke_optional_format_plugins(monkeypatch):
+    def unsupported(*args, **kwargs):
+        raise ModuleNotFoundError("unexpected HEIF decoder")
+
+    monkeypatch.setattr("PIL.Image.open", unsupported)
+    assert decode_photo(b"corrupt-jpeg") is None
+
+
+def _start_without_weights(stop):
+    photo_vision.warm_vision = lambda _: None
+    photo_vision._warm_child(stop)
+
+
+def test_isolated_reader_survives_unsupported_input(monkeypatch):
+    monkeypatch.setattr(photo_vision, "_warm_child", _start_without_weights)
+    gif = BytesIO()
+    Image.new("RGB", (1, 1)).save(gif, format="GIF")
+    worker = photo_vision.PhotoWorker()
+    try:
+        worker.start()
+        with pytest.raises(BusinessException) as exc:
+            worker.read(gif.getvalue(), 12, lambda: 10)
+        assert exc.value.error_code == ErrorCode.INVALID_INPUT
+        result = worker.read(b"corrupt-jpeg", 13, lambda: 10)
+        assert result.photoGuidance.photoId == 13
+        assert result.photoGuidance.reason == "FILE_UNREADABLE"
+    finally:
+        worker.close()

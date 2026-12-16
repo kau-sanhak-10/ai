@@ -1,13 +1,13 @@
+import asyncio
 from contextlib import asynccontextmanager
 
-import anyio
 from fastapi import FastAPI
 
 from app.api import health, inquiries, rules
 from app.common.errors import register_exception_handlers
 from app.core.config import get_settings
 from app.intake.audit import configure_audit_logging
-from app.intake.photo_vision import warm_vision
+from app.intake.photo_vision import PHOTO_WORKER, PhotoWorker
 
 
 def create_app() -> FastAPI:
@@ -18,9 +18,16 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        if settings.photo_s3_bucket:
-            await anyio.to_thread.run_sync(warm_vision, settings)
-        yield
+        if not settings.photo_s3_bucket:
+            yield
+            return
+        worker = PhotoWorker()
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(PHOTO_WORKER, worker.start)
+            yield {"photo_worker": worker}
+        finally:
+            await loop.run_in_executor(PHOTO_WORKER, worker.close)
 
     app = FastAPI(
         title="일로 AI 서버",

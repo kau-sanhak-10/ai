@@ -1,7 +1,5 @@
 import re
 
-from .lcd_word_type import encoding, word_class
-
 
 def overlap(inner, outer):
     a, b, c, d = inner
@@ -34,6 +32,7 @@ def build(v, controller_weights, word_weights, display, counts):
     import torch
 
     from . import load_detector
+    from .lcd_word_type import encoding, word_class
     from .learned_display import _display_input, recognize_display
 
     controller = load_detector(controller_weights)

@@ -12,7 +12,8 @@ def one_letter_diff(first, second):
 def install_scope_output(vision, *, native_recheck=False, native_recognition=None):
     """Limit only the published PHOTO model observation, after existing OCR checks."""
 
-    families = [row["supported_family"] for row in table()]
+    catalog = {row["supported_family"]: row["manufacturer"] for row in table()}
+    families = list(catalog)
     if len(families) != 15 or len({normalize(name) for name in families}) != 15:
         raise ValueError("expected 15 distinct supported model families")
     counts = Counter()
@@ -76,6 +77,16 @@ def install_scope_output(vision, *, native_recheck=False, native_recognition=Non
 
     @wraps(original)
     def limited(result, photo_id):
+        if getattr(vision, "caption_value_reader", None) and result.get("model"):
+            family = family_for(normalize(result["model"]), families)
+            if family and result["photo_type"] in {"NAMEPLATE", "BODY"}:
+                maker = catalog[family]
+                if result.get("manufacturer") not in (None, maker):
+                    result = {**result, "model": None}
+                else:
+                    result = {**result, "manufacturer": maker}
+                    if (result.get("guidance") or {}).get("target") == "LABEL":
+                        result["guidance"] = None
         observation = original(result, photo_id)
         for index, item in enumerate(observation.observations):
             if item.fieldKey != "model" or item.source != "PHOTO" or not item.value:

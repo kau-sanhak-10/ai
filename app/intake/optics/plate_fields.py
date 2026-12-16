@@ -324,9 +324,33 @@ def install_plate_fields(
             if reuse_panel_context and remaining is not None and kwargs.get("value_reader") is None:
 
                 def recover(chip, tokens):
-                    if max(chip.size) > 768 or (remaining() or 0.0) < 4.0:
+                    if (remaining() or 0.0) < 4.0:
                         return None
                     usable = [t for t in tokens if t["complete"] and t["score"] >= 0.85]
+                    if (
+                        supplemental_context_ocr
+                        and getattr(vision, "caption_value_reader", None)
+                        and (remaining() or 0.0) >= 7.0
+                    ):
+                        # The panel, independently cropped header and value must agree.
+                        printed = [normalized(t["text"]) for t in usable if t["score"] >= 0.9]
+                        if any(s.startswith("모델") for s in printed):
+                            header = vision.extract_with_text([], usable)
+                            if header["manufacturer"] and header["photo_type"] not in {
+                                "CONTROLLER",
+                                "NOT_BOILER",
+                            }:
+                                verified = verify_supplement(chip, header, reader, remaining)
+                                if verified is not header:
+                                    name = normalized(verified["model"])
+                                    if (
+                                        "모델" + name in printed or "모델명:" + name in printed
+                                    ) and (
+                                        not header["model"] or normalized(header["model"]) == name
+                                    ):
+                                        return verified
+                    if max(chip.size) > 768:
+                        return None
                     if not boiler_context(vision, usable):
                         return None
                     original = vision.extract_with_text([], usable)

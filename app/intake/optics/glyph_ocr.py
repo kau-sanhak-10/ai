@@ -18,6 +18,15 @@ MODEL_NAME = "en_PP-OCRv5_mobile_rec"
 MODEL_FILES = ("inference.json", "inference.pdiparams", "inference.yml")
 
 
+def fit_glyph(bgr):
+    # One extra-wide crop otherwise expands the entire batch beyond the static graph.
+    if bgr.shape[1] * 48 > bgr.shape[0] * 320:
+        import cv2
+
+        return cv2.resize(bgr, (320, 48), interpolation=cv2.INTER_LINEAR)
+    return bgr
+
+
 class GlyphOCR:
     def __init__(self, locator, recognizer):
         self.locator = locator
@@ -34,7 +43,6 @@ class GlyphOCR:
 
     def read(self, pixels: "Tensor", *, original_crop=None, letterbox=None) -> str | None:
         """Read one display crop (CPU RGB float CHW, 0..1); abstain without enough evidence."""
-        import cv2
         import numpy as np
         import torch
 
@@ -95,10 +103,7 @@ class GlyphOCR:
                 rgb = np.asarray(original_crop.crop((x1, y1, x2, y2)))
             bgr = rgb[:, :, ::-1].copy()
 
-        # Match the diagnostic's aspect fit and maximum width, without static OCR stretching.
-        if bgr.shape[1] * 48 > bgr.shape[0] * 320:
-            bgr = cv2.resize(bgr, (320, 48), interpolation=cv2.INTER_LINEAR)
-        found = self.recognizer.predict(input=bgr, batch_size=1)
+        found = self.recognizer.predict(input=fit_glyph(bgr), batch_size=1)
         if not isinstance(found, list) or len(found) != 1:
             return None
         data = getattr(found[0], "json", None)

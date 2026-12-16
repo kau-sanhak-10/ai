@@ -4,8 +4,6 @@ from contextvars import ContextVar
 from functools import wraps
 from itertools import combinations
 
-from .lcd_banks import numeric_agreement
-
 TEMPERATURE = re.compile(r"(?:현재|설정|희망|실내)\s*온도|°\s*C|℃")
 
 
@@ -25,6 +23,7 @@ def install_left_lamp(vision, artifact, numeric_weights, counts):
 
     from .glyph_ocr import GlyphOCR
     from .indicator_geometry import pixel_tile, project
+    from .lcd_banks import numeric_agreement
     from .learned_display import _display_input, display_code
 
     report = json.loads((artifact / "report.json").read_text(encoding="utf-8"))

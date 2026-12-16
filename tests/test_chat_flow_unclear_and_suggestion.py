@@ -644,11 +644,19 @@ def test_same_photo_alone_again_and_again_reaches_the_question_limit():
     assert all(a != b for a, b in zip(questions, questions[2:], strict=False))
 
 
-def test_photo_alone_after_a_question_still_repeats_it_once():
+@pytest.mark.parametrize(
+    "question",
+    [
+        "난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?",
+        "난방, 온수, 전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?\n"
+        "가능하시다면 보일러 본체(모델명 스티커)와 조절기 사진도 함께 보내주세요.",
+    ],
+)
+def test_photo_alone_after_a_question_still_repeats_it_once(question):
     req = chat(
         ("AI", GREETING),
         ("CUSTOMER", "보일러가 이상해요"),
-        ("AI", "난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?"),
+        ("AI", question),
         ("CUSTOMER", ""),
         categories=("REPAIR",),
         ask_counts={"symptom": 0},
