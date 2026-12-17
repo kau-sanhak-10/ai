@@ -4,7 +4,12 @@ import re
 
 from app.intake.contracts import AnalyzeRequest, Message, Understanding
 from app.intake.symptom_rules import is_specific_symptom
-from app.intake.unclear_rules import GENERAL_REASK, is_unclear_reply
+from app.intake.unclear_rules import (
+    GENERAL_REASK,
+    HEATING_QUESTION,
+    is_heating_question,
+    is_unclear_reply,
+)
 from app.intake.work_category_rules import is_short_yes_or_no
 
 OFF_TOPIC_REASON = "보일러 접수와 무관한 답변으로 기존 질문 안내"
@@ -56,6 +61,8 @@ def is_off_topic(request: AnalyzeRequest, raw: Understanding) -> bool:
 def redirect_question(previous: Message | None) -> str:
     if previous is None or previous.sender != "AI":
         return GENERAL_REASK
+    if is_heating_question(previous.content):
+        return HEATING_QUESTION
     # 직전 사진 판독 안내와 반복된 무관 안내는 다시 붙이지 않는다.
     question = previous.content.rsplit("\n\n", 1)[-1].strip()
     if not question or question.startswith(("안녕하세요", OFF_TOPIC_REPLY)):
