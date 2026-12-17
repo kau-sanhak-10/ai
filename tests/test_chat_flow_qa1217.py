@@ -196,3 +196,67 @@ def test_thanks_before_schedule_guide_is_not_schedule_note():
     req = chat(("AI", REPAIR_QUESTION), ("CUSTOMER", "감사합니다"), ask_counts={"work_category": 0})
     result = run(req, FakeProvider(work_category=None))
     assert THANKS_REPLY not in result.reply.content
+
+
+# PR #53 CodeRabbit 지적
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("사장님 연결해 주시고 수리는 안 할래요", "ASK_OWNER"),
+        ("사람이랑 얘기하고파요", "ASK_OWNER"),
+        ("사람이랑 얘기 안 하고파요", "OTHER"),
+        ("상담사 근무시간 알려주세요", "OTHER"),
+        ("상담원 근무시간 알려주세요", "OTHER"),
+        ("사람이랑 얘기 안 할래요", "OTHER"),
+    ],
+)
+def test_person_request_review_cases(text, expected):
+    assert normalize_customer_intent("OTHER", text, has_observations=False) == expected
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("교체 부탁드려요", True),
+        ("교체 요청합니다", True),
+        ("보일러 교체해 주실 필요 없어요", False),
+        ("보일러 교체하려는 건 아니에요", False),
+        ('"교체해 주세요"라는 예문이에요', False),
+    ],
+)
+def test_non_repair_request_review_cases(text, expected):
+    assert requests_non_repair_work(text) is expected
+
+
+def test_explicit_cancel_after_repair_suggestion_is_quit():
+    req = chat(
+        ("AI", REPAIR_SUGGESTION), ("CUSTOMER", "접수 취소할게요"), ask_counts={"work_category": 0}
+    )
+    result = run(req, FakeProvider(work_category=None))
+    assert result.reply.content == QUIT_REPLY
+
+
+def test_contact_with_new_error_code_keeps_extracted_fact():
+    req = scheduled("010-1234-5678이고 에러코드 95도 떠요")
+    latest = req.messages[-1].messageId
+    provider = FakeProvider(
+        text_facts=[
+            {
+                "fieldKey": "error_code",
+                "value": "95",
+                "source": "CUSTOMER",
+                "evidence": {"messageId": latest},
+                "observedText": "에러코드 95",
+            }
+        ]
+    )
+    result = run(req, provider)
+    assert result.nextAction.action == "CHECK_SCHEDULE"
+    assert any(f.fieldKey == "error_code" and f.value == "95" for f in result.facts)
+    assert result.reply.content == f"{CONTACT_IN_CHAT_REPLY}\n\n{SCHEDULE_UPDATED_REPLY}"
+
+
+def test_contact_with_safety_report_is_not_sent_to_form():
+    result = run(scheduled("010-1234-5678 인데 보일러에서 연기가 나요"), FakeProvider(safety=True))
+    assert result.nextAction.action == "ESCALATE_TO_OWNER"
+    assert CONTACT_IN_CHAT_REPLY not in result.reply.content

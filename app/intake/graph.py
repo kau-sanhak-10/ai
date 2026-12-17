@@ -1397,7 +1397,13 @@ def build_workflow(
             if previous is None or not previous.content.endswith(_SCHEDULE_REPLIES):
                 content = SCHEDULE_READY_REPLY
             elif note := state.get("scheduleNote"):
-                content = f"{note}\n\n{SCHEDULE_PROCEED_REPLY}"
+                # 연락처와 함께 새 증상·오류코드를 말하면 반영했다는 말도 함께 한다.
+                tail = (
+                    SCHEDULE_UPDATED_REPLY
+                    if latest is not None and _updated_by(state, latest)
+                    else SCHEDULE_PROCEED_REPLY
+                )
+                content = f"{note}\n\n{tail}"
             elif latest is not None and _updated_by(state, latest):
                 content = SCHEDULE_UPDATED_REPLY
             else:

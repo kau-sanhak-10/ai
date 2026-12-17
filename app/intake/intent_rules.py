@@ -14,7 +14,7 @@ _CLAUSE_BREAK = re.compile(r"[.!?。！？,，;；\n]+|하지만|그런데|대�
 _REFUSAL = re.compile(
     r"하지마|주지마|하지말|주지말|말아|말았|필요없|원하지않|원치않|싫|사양|거절|"
     r"요청한적없|부탁한적없|하지않|주지않|드리지않|말고|"
-    r"안해|안주|안받|않아도|않으셔도|필요하지않|싶지않|싶진않|안할래|안할게"
+    r"안해|안주|안받|않아도|않으셔도|필요하지않|싶지않|싶진않|안하고파|하고프지않"
 )
 _PAST_OR_REPORT = re.compile(
     r"했|했었|하셨|해주셨|해줬|주셨|주었|받았|드렸|해주신|"
@@ -32,7 +32,12 @@ _REQUEST = re.compile(
     r"할래|하고파"
 )
 _OWNER_TOPIC = re.compile(r"사장님|담당자|상담원|상담사|직원|사람|직접")
-_CONTACT_ACTION = re.compile(r"연결|상담|통화|대화|얘기|이야기|바꿔|바꾸어|전화(?!번호)")
+# '상담사·상담원'의 '상담'은 연결 동작이 아니다.
+_CONTACT_ACTION = re.compile(r"연결|상담(?![사원])|통화|대화|얘기|이야기|바꿔|바꾸어|전화(?!번호)")
+# 12/17: '안 할래요'는 바로 앞 연결 동작만 거절한다. '연결해 주시고 수리는 안 할래요'는 연결 요청.
+_CONTACT_REFUSAL = re.compile(
+    r"(?:연결|상담|통화|대화|얘기|이야기|전화)(?:은|는|도|까지)?(?:더)?안할(?:래|게|께)"
+)
 _CALLBACK_TOPIC = re.compile(r"전화(?!번호)|연락(?!처|번호)|회신|콜백")
 _WORK_UNCERTAINTY = re.compile(r"잘모르|모르겠|판단(?:하기|이)?어려")
 _UNCERTAINTY_TOPIC = re.compile(
@@ -87,6 +92,8 @@ def _is_request(clause: str, intent: str, *, latest_message: str) -> bool:
     if not (_REQUEST.search(compact) or _CURRENT_WISH.search(compact)):
         return False
     if intent == "ASK_OWNER":
+        if _CONTACT_REFUSAL.search(compact):
+            return False
         if _OWNER_TOPIC.search(compact) and _CONTACT_ACTION.search(compact):
             return True
         # 방문·수리 요청 자체와 구분한다. 같은 최신 메시지에서 판단을 사람에게 맡길 때만 이관한다.

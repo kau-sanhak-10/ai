@@ -496,7 +496,7 @@ def normalize_work_category(
 # 12/17 QA: 고장 수리가 아닌 작업 요청. 부품 교체는 수리라서 제외한다.
 _NON_REPAIR_WISH = (
     r"(?:하고싶|하고파|하려|할래|할게|해주|해줘|해줄|받고싶|받으려|가능|할수있|되나|될까|"
-    r"문의|원해|원합|알아보)"
+    r"문의|원해|원합|알아보|부탁|요청)"
 )
 _NON_REPAIR_WORK = re.compile(
     r"(?:교체|새로바꾸|새걸로바꾸|설치|청소)(?:를|을|도|만)?"
@@ -505,13 +505,19 @@ _NON_REPAIR_WORK = re.compile(
     + r"|(?:옮겨|이전)(?:서)?(?:달|설치|해)?(?:주|줘|줄|수있|하고싶|하려|할래|가능|되나|될까|문의)"
 )
 _NOT_WISH = re.compile(r"^(?:진|지는|지)?않|^(?:지|진)?마")
+# 요청 말 뒤 같은 절에 붙은 부정: '교체해 주실 필요 없어요', '교체하려는 건 아니에요'
+_LATER_DENIAL = re.compile(r"필요없|아니|않|싫|말아|마세|생각없")
+_CLAUSE_END = re.compile(r"[.!?。！？,，;；\n]|는데|지만|그리고|그런데")
 
 
 def requests_non_repair_work(text: str) -> bool:
     """교체·설치·이전 설치·청소를 지금 원하는 말인지. 부정·부품 교체는 제외한다."""
-    compact = re.sub(r"\s+", "", text)
+    # 따옴표 속 예문·전달한 말은 고객 자신의 요청이 아니다.
+    compact = re.sub(r"[^\S\n]+", "", _asserted_work_content(text))
     if _has_target(_PART_REPLACEMENT, compact):
         return False
-    return any(
-        not _NOT_WISH.match(compact[match.end() :]) for match in _NON_REPAIR_WORK.finditer(compact)
-    )
+    for match in _NON_REPAIR_WORK.finditer(compact):
+        rest = _CLAUSE_END.split(compact[match.end() :], maxsplit=1)[0]
+        if not _NOT_WISH.match(rest) and not _LATER_DENIAL.search(rest):
+            return True
+    return False

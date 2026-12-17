@@ -144,10 +144,10 @@ def intake_help(
     if is_cost_question(text):
         return "정확한 비용은 사장님이 보일러 상태와 필요한 작업을 확인한 뒤 안내해 드려요."
     # 네/아니요를 묻는 제안 뒤의 '안 할래요'는 제안 거절이므로 기존 흐름에서 판단한다.
-    if (
-        _QUIT.fullmatch(re.sub(r"[~!.?？^ㅠㅜ]+$", "", compact))
-        and not is_repair_suggestion(last)
-        and not is_inspection_suggestion(last)
+    # '접수 취소할게요'처럼 접수 자체를 그만두는 말은 제안 뒤에도 그만두기로 본다.
+    if _QUIT.fullmatch(re.sub(r"[~!.?？^ㅠㅜ]+$", "", compact)) and (
+        re.search(r"취소|그만|접수|상담|예약|신청|문의", compact)
+        or not (is_repair_suggestion(last) or is_inspection_suggestion(last))
     ):
         return QUIT_REPLY
     if (
