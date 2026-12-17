@@ -94,6 +94,7 @@ from app.intake.unclear_rules import (
     UNCLEAR_REPLY_PREFIX,
     follows_unclear_reask,
     intake_help,
+    is_heating_question,
     is_unclear_reply,
     latest_customer_and_previous_reply,
     reask_question,
@@ -413,9 +414,7 @@ def build_workflow(
         if not heating_complaint(symptom) and pipe_noise_target(symptom) is None:
             symptom = (
                 heating_answer(symptom)
-                if previous
-                and previous.sender == "AI"
-                and previous.content.endswith(HEATING_QUESTION)
+                if previous and previous.sender == "AI" and is_heating_question(previous.content)
                 else None
             )
         if symptom:
@@ -1168,6 +1167,8 @@ def build_workflow(
                 "남겨주신 내용을 바탕으로 상담을 이어가 주세요.",
             }:
                 return ""
+            if is_heating_question(previous):
+                return HEATING_QUESTION
             previous = previous.rsplit("\n\n", 1)[-1].strip()
             if not previous:
                 continue
@@ -1215,11 +1216,9 @@ def build_workflow(
                 resume = "오른쪽 위 ‘접수’를 눌러 진행해 주세요."
             elif is_repair_suggestion(last) or is_inspection_suggestion(last):
                 resume = reask_question(previous)
-            elif (
-                is_work_category_question(last)
-                or last.endswith(HEATING_QUESTION)
-                or asked_symptom_change(last)
-            ):
+            elif is_heating_question(last):
+                resume = HEATING_QUESTION
+            elif is_work_category_question(last) or asked_symptom_change(last):
                 resume = last.rsplit("\n\n", 1)[-1]
             else:
                 resume = "보일러를 쓰시면서 어떤 점이 불편하셨어요?"
