@@ -98,6 +98,7 @@ from app.intake.unclear_rules import (
     is_unclear_reply,
     latest_customer_and_previous_reply,
     reask_question,
+    schedule_note,
 )
 from app.intake.work_category_rules import (
     INSPECTION_REPAIR_QUESTION,
@@ -191,6 +192,7 @@ class IntakeState(TypedDict, total=False):
     workCategory: CategoryDecision
     workCategoryFollowup: WorkCategoryFollowup | None
     helpReply: str | None
+    scheduleNote: str | None
     safety: Safety
     facts: list[Fact]
     conflicts: list[Conflict]
@@ -477,6 +479,14 @@ def build_workflow(
             "workCategory": category,
             "workCategoryFollowup": followup,
             "helpReply": help_reply,
+            "scheduleNote": schedule_note(latest.content)
+            if previous is not None
+            and previous.content.endswith(_SCHEDULE_REPLIES)
+            and not help_reply
+            and not unsupported
+            and not gas_report
+            and intent not in {"ASK_OWNER", "CALLBACK"}
+            else None,
             "safety": Safety(
                 flag=state["request"].safetyFlag or raw.safety.flag or gas_report,
                 reasons=safety_reasons,
@@ -884,7 +894,11 @@ def build_workflow(
                     reason="접수 안내 후 이전 질문 유지",
                 ),
             }
-        if state.get("offTopic") and not state.get("costQuestion"):
+        if (
+            state.get("offTopic")
+            and not state.get("costQuestion")
+            and not state.get("scheduleNote")
+        ):
             return {
                 "stage": "DECIDE",
                 "nextAction": NextAction(
@@ -1382,6 +1396,8 @@ def build_workflow(
             latest, previous = latest_customer_and_previous_reply(state["request"].messages)
             if previous is None or not previous.content.endswith(_SCHEDULE_REPLIES):
                 content = SCHEDULE_READY_REPLY
+            elif note := state.get("scheduleNote"):
+                content = f"{note}\n\n{SCHEDULE_PROCEED_REPLY}"
             elif latest is not None and _updated_by(state, latest):
                 content = SCHEDULE_UPDATED_REPLY
             else:

@@ -122,6 +122,19 @@ def reask_question(previous: Message | None) -> str:
     return GENERAL_REASK
 
 
+def schedule_note(text: str) -> str | None:
+    """일정 안내 뒤 고맙다는 말·채팅에 적은 연락처에 붙일 한마디.
+
+    접수 이동 창이 다시 뜨도록 일정 안내(CHECK_SCHEDULE) 앞에 붙여 쓴다.
+    """
+    compact = re.sub(r"\s+", "", text).rstrip(".?!~？")
+    if _THANKS.fullmatch(re.sub(r"[~!.?？^ㅎㅋ♡❤😊🙏]+$", "", compact)):
+        return THANKS_REPLY
+    if _PHONE.search(compact) or _ADDRESS.search(text):
+        return CONTACT_IN_CHAT_REPLY
+    return None
+
+
 def intake_help(
     text: str, previous: Message | None, automatic: bool, *, schedule_ready: bool
 ) -> str | None:
@@ -137,10 +150,6 @@ def intake_help(
         and not is_inspection_suggestion(last)
     ):
         return QUIT_REPLY
-    if schedule_ready and _THANKS.fullmatch(re.sub(r"[~!.?？^ㅎㅋ♡❤😊🙏]+$", "", compact)):
-        return THANKS_REPLY
-    if schedule_ready and (_PHONE.search(compact) or _ADDRESS.search(text)):
-        return CONTACT_IN_CHAT_REPLY
     if (
         not schedule_ready
         and re.fullmatch(

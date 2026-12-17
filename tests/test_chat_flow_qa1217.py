@@ -42,6 +42,8 @@ def scheduled(text, previous=SCHEDULE_READY_REPLY):
 @pytest.mark.parametrize("text", ["감사합니다~", "네 감사해요", "고마워요!", "수고하세요"])
 def test_thanks_after_schedule_guide_gets_thanks_not_schedule_notice(text):
     result = run(scheduled(text), FakeProvider())
+    # 일정 안내로 보내야 고객 화면에 접수 이동 창이 다시 뜬다.
+    assert result.nextAction.action == "CHECK_SCHEDULE"
     assert result.reply.content == f"{THANKS_REPLY}\n\n{SCHEDULE_PROCEED_REPLY}"
 
 
@@ -55,6 +57,8 @@ def test_thanks_after_schedule_guide_gets_thanks_not_schedule_notice(text):
 )
 def test_contact_typed_in_chat_points_to_intake_form(text):
     result = run(scheduled(text), FakeProvider())
+    # 일정 안내로 보내야 고객 화면에 접수 이동 창이 다시 뜬다.
+    assert result.nextAction.action == "CHECK_SCHEDULE"
     assert result.reply.content == f"{CONTACT_IN_CHAT_REPLY}\n\n{SCHEDULE_PROCEED_REPLY}"
 
 
@@ -186,3 +190,9 @@ def test_non_repair_request_with_symptom_keeps_normal_flow():
 )
 def test_person_request_phrases(text, expected):
     assert normalize_customer_intent("OTHER", text, has_observations=False) == expected
+
+
+def test_thanks_before_schedule_guide_is_not_schedule_note():
+    req = chat(("AI", REPAIR_QUESTION), ("CUSTOMER", "감사합니다"), ask_counts={"work_category": 0})
+    result = run(req, FakeProvider(work_category=None))
+    assert THANKS_REPLY not in result.reply.content
