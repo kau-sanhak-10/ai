@@ -4,6 +4,7 @@ import pytest
 
 from app.intake.cost_rules import COST_REPLY
 from app.intake.off_topic_rules import OFF_TOPIC_REPLY
+from app.intake.symptom_rules import heating_complaint
 from app.intake.unclear_rules import UNCLEAR_REPLY_PREFIX
 from tests.test_chat_flow_unclear_and_suggestion import GREETING, chat
 from tests.test_intake_graph import FakeProvider, run
@@ -35,8 +36,9 @@ STORED_QUESTIONS = [
         [("CUSTOMER", OFF_TOPIC_REPLY), ("AI", GREETING)],
     ],
 )
-def test_normal_heating_question_does_not_duplicate_frontend_photo_notice(history):
-    req = chat(*history, ("CUSTOMER", "방이 좀 추워요"))
+@pytest.mark.parametrize("text", ["방이 좀 추워요", "너무 집이 추워요", "집이 너무 추워요"])
+def test_normal_heating_question_does_not_duplicate_frontend_photo_notice(history, text):
+    req = chat(*history, ("CUSTOMER", text))
     req.fields = []
     result = run(req, FakeProvider(work_category=None))
     assert result.nextAction.action == "ASK_MORE_INFO"
@@ -45,7 +47,8 @@ def test_normal_heating_question_does_not_duplicate_frontend_photo_notice(histor
     assert PHOTO_REQUEST not in result.reply.content
 
 
-def test_cold_room_after_off_topic_reply_includes_optional_photo_request():
+@pytest.mark.parametrize("text", ["방이 좀 추워요", "너무 집이 추워요", "집이 너무 추워요"])
+def test_cold_room_after_off_topic_reply_includes_optional_photo_request(text):
     req = chat(("AI", GREETING), ("CUSTOMER", "똥"))
     req.fields = []
     redirected = run(req, OffTopicProvider(evidence_for(req), work_category=None))
@@ -54,7 +57,7 @@ def test_cold_room_after_off_topic_reply_includes_optional_photo_request():
         ("AI", GREETING),
         ("CUSTOMER", "똥"),
         ("AI", redirected.reply.content),
-        ("CUSTOMER", "방이 좀 추워요"),
+        ("CUSTOMER", text),
     ]
     req = chat(*turns)
     req.fields = []
@@ -77,6 +80,29 @@ def test_cold_room_after_off_topic_reply_includes_optional_photo_request():
     result = run(req, FakeProvider(work_category=None))
     assert result.nextAction.targetFieldKeys == ["work_category"]
     assert PHOTO_REQUEST not in result.reply.content
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("너무 집이 추워요", True),
+        ("너무집이추워요", True),
+        ("너무 방이 추워요", True),
+        ("너무 집안이 추워요", True),
+        ("너무 집이 춥습니다", True),
+        ("안녕하세요 너무 집이 추워요.", True),
+        ("집이 너무 추워요", True),
+        ("밖이 너무 추워요", False),
+        ("너무 날씨가 추워요", False),
+        ("너무 집이 좋아요", False),
+        ("너무 집이 춥지 않아요", False),
+        ("너무 집이 추우면 수리할게요", False),
+        ("너무 집이 추운지는 모르겠어요", False),
+        ("'너무 집이 추워요'라고 말했어요", False),
+    ],
+)
+def test_cold_word_order_still_requires_a_current_indoor_complaint(text, expected):
+    assert heating_complaint(text) is expected
 
 
 @pytest.mark.parametrize("previous", STORED_QUESTIONS)
