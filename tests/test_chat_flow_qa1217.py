@@ -111,7 +111,7 @@ def test_same_value_again_is_not_reported_as_update():
 
 
 @pytest.mark.parametrize(
-    "text", ["아 그냥 취소할게요", "아 그냥 됐어요 안 할래요", "접수 그만할게요", "됐어요"]
+    "text", ["아 그냥 취소할게요", "아 그냥 됐어요 안 할래요", "접수 그만할게요", "접수는 됐어요"]
 )
 def test_quit_gets_stop_notice_without_another_question(text):
     collecting = chat(
@@ -260,3 +260,21 @@ def test_contact_with_safety_report_is_not_sent_to_form():
     result = run(scheduled("010-1234-5678 인데 보일러에서 연기가 나요"), FakeProvider(safety=True))
     assert result.nextAction.action == "ESCALATE_TO_OWNER"
     assert CONTACT_IN_CHAT_REPLY not in result.reply.content
+
+
+@pytest.mark.parametrize("text", ["됐어요", "됐습니다.", "그냥 됐어요", "필요없어요"])
+def test_bare_done_is_not_quit(text):
+    """사진을 보낸 뒤 '됐어요'(보냈어요)일 수 있어서 상담을 끝내지 않음."""
+    for previous in (SYMPTOM_QUESTION, "보일러 조절기 화면이 보이게 사진을 보내 주세요."):
+        req = chat(
+            ("AI", GREETING),
+            ("CUSTOMER", "보일러가 고장났는데"),
+            ("AI", previous),
+            ("CUSTOMER", text),
+            ask_counts={"symptom": 0},
+        )
+        req.fields = []
+        result = run(req, FakeProvider(work_category=None))
+        assert result.reply.content != QUIT_REPLY
+    result = run(scheduled(text), FakeProvider(work_category=None))
+    assert result.reply.content != QUIT_REPLY
