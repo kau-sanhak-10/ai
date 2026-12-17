@@ -1,4 +1,4 @@
-"""C-07: 난방 확인 질문의 선택적 사진 안내와 기존 대화의 후속 답변을 보존한다."""
+"""C-07: 정상 대화의 사진 안내 중복을 막고 무관한 답변 뒤의 안내만 보완한다."""
 
 import pytest
 
@@ -19,7 +19,30 @@ STORED_QUESTIONS = [
     EXPECTED_QUESTION,
     f"{LEGACY_QUESTION}\n\n{PHOTO_REQUEST}",
     f"{OFF_TOPIC_REPLY}\n\n{EXPECTED_QUESTION}",
+    f"{COST_REPLY}\n\n{OFF_TOPIC_REPLY}\n\n{LEGACY_QUESTION}",
 ]
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        [("AI", GREETING)],
+        [
+            ("AI", GREETING),
+            ("CUSTOMER", "안녕하세요"),
+            ("AI", "안녕하세요! 보일러를 쓰시면서 어떤 점이 불편하셨어요?"),
+        ],
+        [("CUSTOMER", OFF_TOPIC_REPLY), ("AI", GREETING)],
+    ],
+)
+def test_normal_heating_question_does_not_duplicate_frontend_photo_notice(history):
+    req = chat(*history, ("CUSTOMER", "방이 좀 추워요"))
+    req.fields = []
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.action == "ASK_MORE_INFO"
+    assert result.nextAction.targetFieldKeys == ["symptom"]
+    assert result.reply.content == LEGACY_QUESTION
+    assert PHOTO_REQUEST not in result.reply.content
 
 
 def test_cold_room_after_off_topic_reply_includes_optional_photo_request():
@@ -48,6 +71,13 @@ def test_cold_room_after_off_topic_reply_includes_optional_photo_request():
         assert result.nextAction.targetFieldKeys == []
         assert result.reply.content == f"{OFF_TOPIC_REPLY}\n\n{EXPECTED_QUESTION}"
 
+    turns.extend([("AI", result.reply.content), ("CUSTOMER", "난방만요")])
+    req = chat(*turns, ask_counts={"symptom": 0})
+    req.fields = []
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.targetFieldKeys == ["work_category"]
+    assert PHOTO_REQUEST not in result.reply.content
+
 
 @pytest.mark.parametrize("previous", STORED_QUESTIONS)
 @pytest.mark.parametrize("answer", ["난방만요", "둘 다요"])
@@ -62,7 +92,7 @@ def test_heating_answer_without_photos_advances_to_work_question(previous, answe
 
 @pytest.mark.parametrize("previous", STORED_QUESTIONS)
 @pytest.mark.parametrize("text", ["똥", "엥", "비용 얼마들어요?", "사진이 없는데 괜찮을까요?"])
-def test_redirect_and_side_questions_preserve_whole_heating_question(previous, text):
+def test_photo_notice_is_limited_to_off_topic_heating_conversations(previous, text):
     req = chat(("AI", previous), ("CUSTOMER", text), ask_counts={"symptom": 0})
     req.fields = []
     provider = (
@@ -73,13 +103,15 @@ def test_redirect_and_side_questions_preserve_whole_heating_question(previous, t
     result = run(req, provider)
     assert result.nextAction.targetFieldKeys == []
     assert result.nextAction.action in {"ASK_MORE_INFO", "ANSWER_SIDE_QUESTION"}
-    assert result.reply.content.endswith(EXPECTED_QUESTION)
-    assert result.reply.content.count(PHOTO_REQUEST) == 1
+    after_off_topic = text == "똥" or OFF_TOPIC_REPLY in previous
+    question = EXPECTED_QUESTION if after_off_topic else LEGACY_QUESTION
+    assert result.reply.content.endswith(question)
+    assert result.reply.content.count(PHOTO_REQUEST) == int(after_off_topic)
     if text == "똥":
-        assert result.reply.content == f"{OFF_TOPIC_REPLY}\n\n{EXPECTED_QUESTION}"
+        assert result.reply.content == f"{OFF_TOPIC_REPLY}\n\n{question}"
     elif text == "엥":
-        assert result.reply.content == f"{UNCLEAR_REPLY_PREFIX} {EXPECTED_QUESTION}"
+        assert result.reply.content == f"{UNCLEAR_REPLY_PREFIX} {question}"
     elif text == "비용 얼마들어요?":
-        assert result.reply.content == f"{COST_REPLY}\n\n{EXPECTED_QUESTION}"
+        assert result.reply.content == f"{COST_REPLY}\n\n{question}"
     else:
         assert "글로만 접수" in result.reply.content

@@ -87,6 +87,7 @@ from app.intake.symptom_rules import (
     symptoms_contradict,
 )
 from app.intake.unclear_rules import (
+    HEATING_PHOTO_REQUEST,
     HEATING_QUESTION,
     PHOTO_HELP,
     PHOTO_QUESTION,
@@ -1248,9 +1249,21 @@ def build_workflow(
             )
         return ""
 
+    def heating_question_reply(state: IntakeState, content: str) -> str:
+        if not is_heating_question(content):
+            return content
+        # 정상 대화의 사진 안내는 프론트가 맡고, 무관한 답변 뒤의 누락만 보완한다.
+        after_off_topic = state["nextAction"].reason == OFF_TOPIC_REASON or any(
+            message.sender == "AI" and strip_cost_reply(message.content).startswith(OFF_TOPIC_REPLY)
+            for message in state["request"].messages
+        )
+        question = content.strip().removesuffix(HEATING_PHOTO_REQUEST).rstrip()
+        return f"{question}\n{HEATING_PHOTO_REQUEST}" if after_off_topic else question
+
     def with_context_reply(state: IntakeState, content: str) -> str:
         if state["nextAction"].ruleReason == "SAFETY" or state.get("unsupportedService"):
             return content
+        content = heating_question_reply(state, content)
         if not state["request"].business.autoBookingEnabled and state["nextAction"].action in {
             "COMPLETE",
             "ESCALATE_TO_OWNER",
@@ -1282,7 +1295,11 @@ def build_workflow(
                 resume = "보일러를 쓰시면서 어떤 점이 불편하셨어요?"
             return {
                 "stage": "SUMMARY",
-                "reply": Reply(content=f"{help_reply}\n\n{resume}" if resume else help_reply),
+                "reply": Reply(
+                    content=heating_question_reply(
+                        state, f"{help_reply}\n\n{resume}" if resume else help_reply
+                    )
+                ),
                 "interpretations": [],
             }
         target = action.targetFieldKeys[0] if action.targetFieldKeys else None

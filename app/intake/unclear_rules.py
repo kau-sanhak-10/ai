@@ -25,11 +25,10 @@ from app.intake.work_category_rules import (
 )
 
 UNCLEAR_REPLY_PREFIX = "말씀하신 내용을 제가 잘 이해하지 못했어요."
-_HEATING_QUESTION_TEXT = "방이 따뜻해지지 않는군요. 난방만 안 되나요, 아니면 온수도 안 나오나요?"
+HEATING_QUESTION = "방이 따뜻해지지 않는군요. 난방만 안 되나요, 아니면 온수도 안 나오나요?"
 HEATING_PHOTO_REQUEST = (
     "조절기 표시창이나 보일러 라벨 사진이 있으면 +로 함께 보내 주세요. 사진 없이도 괜찮아요."
 )
-HEATING_QUESTION = f"{_HEATING_QUESTION_TEXT}\n{HEATING_PHOTO_REQUEST}"
 PHOTO_HELP = "사진 전송에 동의하셨다면 입력창 왼쪽 + 버튼으로 보내 주세요. 글로만 접수해도 돼요."
 PHOTO_QUESTION = re.compile(
     r"(?:지금)?(?:보일러)?(?:조절기|표시창|라벨)?사진(?:을|도|은)?"
@@ -113,7 +112,7 @@ def follows_unclear_reask(previous: Message | None) -> bool:
 def is_heating_question(content: str) -> bool:
     # 안내 추가 전의 저장된 질문과 사진 안내가 별도 문단인 질문도 이어서 처리한다.
     question = content.strip().removesuffix(HEATING_PHOTO_REQUEST).rstrip()
-    return question.endswith(_HEATING_QUESTION_TEXT)
+    return question.endswith(HEATING_QUESTION)
 
 
 def reask_question(previous: Message | None) -> str:
