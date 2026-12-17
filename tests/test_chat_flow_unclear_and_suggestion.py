@@ -3,14 +3,18 @@
 import pytest
 
 from app.intake.contracts import Photo
+from app.intake.cost_rules import COST_REPLY
 from app.intake.graph import (
     AUTO_BOOKING_OFF_REPLY,
+    HEATING_QUESTION,
+    OWNER_INTAKE_GUIDANCE,
     SCHEDULE_READY_REPLY,
     SCHEDULE_REPEAT_REPLY,
     WORK_ESCALATION_REPLY,
 )
 from app.intake.unclear_rules import (
     GENERAL_REASK,
+    HEATING_PHOTO_REQUEST,
     UNCLEAR_ESCALATION_REPLY,
     UNCLEAR_REPLY_PREFIX,
     is_unclear_reply,
@@ -18,6 +22,7 @@ from app.intake.unclear_rules import (
 from app.intake.work_category_rules import (
     INSPECTION_SUGGESTION,
     INSPECTION_SUGGESTION_REASK,
+    REPAIR_QUESTION,
     REPAIR_SUGGESTION,
     WORK_CATEGORY_QUESTION,
     WORK_CATEGORY_REASK,
@@ -139,7 +144,7 @@ def test_accepted_inspection_with_auto_booking_off_explains_schedule_handoff():
     )
     result = run(req, FakeProvider(work_category=None))
     assert result.nextAction.action == "ESCALATE_TO_OWNER"
-    assert result.reply.content == AUTO_BOOKING_OFF_REPLY
+    assert result.reply.content == f"{AUTO_BOOKING_OFF_REPLY}\n\n{OWNER_INTAKE_GUIDANCE}"
 
 
 def test_accepted_inspection_stays_on_later_turns():
@@ -302,8 +307,36 @@ def test_no_automatic_booking_without_inspection_gets_owner_check(previous):
     )
     result = run(req, FakeProvider(work_category=None))
     assert result.nextAction.action == "COMPLETE"
-    assert result.reply.content == WORK_ESCALATION_REPLY
+    assert result.reply.content == f"{WORK_ESCALATION_REPLY}\n\n{OWNER_INTAKE_GUIDANCE}"
     assert result.reply.content != INSPECTION_SUGGESTION
+
+
+@pytest.mark.parametrize("answer", ["난방만요", "온수는 잘 나와요. 난방만 안 돼요", "둘 다요"])
+def test_greeting_does_not_spend_symptom_question_or_skip_heating(answer):
+    turns = [("AI", GREETING)]
+    results = []
+    for text in ("안녕하세요!", "방이 너무 추워요", answer):
+        turns.append(("CUSTOMER", text))
+        req = chat(*turns, categories=("REPAIR",), ask_counts=_spring_ask_counts(results))
+        req.fields = []
+        result = run(req, FakeProvider(work_category=None))
+        results.append(result)
+        turns.append(("AI", result.reply.content))
+    assert results[0].reply.content.startswith("안녕하세요")
+    assert results[0].nextAction.targetFieldKeys == []
+    assert results[1].reply.content == f"{HEATING_QUESTION}\n{HEATING_PHOTO_REQUEST}"
+    assert results[1].reply.content.count(HEATING_PHOTO_REQUEST) == 1
+    assert result.nextAction.targetFieldKeys == ["work_category"]
+    assert (result.facts[0].value == "난방 및 온수 안 됨") == (answer == "둘 다요")
+
+
+@pytest.mark.parametrize("answer", ["네 부탁드려요", "네, 방문해 주세요", "예 부탁드립니다"])
+def test_polite_visit_acceptance_requires_proposal(answer):
+    req = chat(("AI", REPAIR_SUGGESTION), ("CUSTOMER", answer), categories=("REPAIR",))
+    model = FakeProvider(work_category=None)
+    assert run(req, model).nextAction.action == "CHECK_SCHEDULE"
+    req.messages[0].content = WORK_CATEGORY_QUESTION
+    assert run(req, model).nextAction.action != "CHECK_SCHEDULE"
 
 
 @pytest.mark.parametrize("inferred", [None, "INSPECTION", "REPAIR", "LEAK", "REPLACEMENT"])
@@ -335,6 +368,9 @@ def test_heating_intake_waits_for_work_answer(inferred, with_photo):
         ]
     second = run(req, model)
     assert ("보일러 제조사: 경동나비엔" in second.reply.content) == with_photo
+    if with_photo:
+        assert "확인해 주세요" not in second.reply.content
+        assert second.reply.content.count("?") == 1
     assert "증상:" not in second.reply.content
     assert model.image_calls == int(with_photo)
     assert not second.conflicts
@@ -362,6 +398,71 @@ def test_heating_intake_waits_for_work_answer(inferred, with_photo):
     assert accepted.nextAction.action == "CHECK_SCHEDULE"
 
 
+@pytest.mark.parametrize("text", ["내일 오후도 되나요?", "언제 오실 수 있나요?", "네?", "네？"])
+def test_visit_question_waits_for_explicit_acceptance(text):
+    turns = [("AI", REPAIR_SUGGESTION), ("CUSTOMER", text)]
+    counts = {"work_category": 1}
+    model = FakeProvider(work_category=None)
+    result = run(chat(*turns, categories=("REPAIR",), ask_counts=counts), model)
+    assert not result.nextAction.targetFieldKeys
+    assert result.workCategory.status == "UNCONFIRMED"
+    assert "수리 방문 시간" in result.reply.content
+    if not text.startswith("네"):
+        assert "연락처와 주소" in result.reply.content
+    for answer, action in [("네 부탁드려요", "CHECK_SCHEDULE"), ("아니요", "ESCALATE_TO_OWNER")]:
+        req = chat(
+            *turns,
+            ("AI", result.reply.content),
+            ("CUSTOMER", answer),
+            ask_counts=counts,
+            categories=("REPAIR",),
+        )
+        assert run(req, model).nextAction.action == action
+
+
+@pytest.mark.parametrize(
+    ("text", "answer"),
+    [
+        ("사진이 없는데 괜찮을까요?", "글로만"),
+        ("조절기 사진 보내도 될까요?", "+ 버튼"),
+        ("수리 비용은 얼마 정도 나오나요?", COST_REPLY),
+        ("모델명은 맞는데 오류코드는 달라요", "정확한 오류코드"),
+        ("네, 맞아요", "사진 내용을 확인"),
+    ],
+)
+def test_side_question_preserves_work_prompt_and_does_not_book(text, answer):
+    prompt = "사진에서 이렇게 읽었어요.\n오류코드: E003\n\n" + REPAIR_QUESTION
+    turns = [("AI", prompt), ("CUSTOMER", text)]
+    counts = {"work_category": 0}
+    model = FakeProvider()
+    result = run(chat(*turns, categories=("REPAIR",), ask_counts=counts), model)
+    assert result.nextAction.action == "ANSWER_SIDE_QUESTION"
+    assert not result.nextAction.targetFieldKeys and not result.facts
+    assert result.workCategory.status == "UNCONFIRMED"
+    assert answer in result.reply.content and "E003" not in result.reply.content
+    assert result.reply.content.endswith(REPAIR_QUESTION)
+    req = chat(
+        *turns,
+        ("AI", result.reply.content),
+        ("CUSTOMER", "잘 모르겠어요"),
+        categories=("REPAIR",),
+        ask_counts=counts,
+    )
+    assert run(req, model).reply.content == REPAIR_SUGGESTION
+
+
+def test_help_preserves_safety_and_scheduling_limits():
+    req = chat(("AI", GREETING), ("CUSTOMER", "내일 오후도 되나요?"), automatic=False)
+    model = FakeProvider(work_category=None)
+    assert "사장님이 일정을 확인" in run(req, model).reply.content
+    req.messages[-1].content = "좀 추운거 같아요. 조절기 사진 보여 드리면 되나요?"
+    req.fields = []
+    assert "+ 버튼" in run(req, model).reply.content
+    req.messages[-1].content = "가스 냄새가 나요. 사진 보내도 될까요?"
+    result = run(req, model)
+    assert result.nextAction.ruleReason == "SAFETY" and "+ 버튼" not in result.reply.content
+
+
 @pytest.mark.parametrize("answer", ["아니요", "잘 모르겠어요", "사장님 확인"])
 def test_declining_repair_does_not_offer_slots(answer):
     req = chat(("AI", REPAIR_SUGGESTION), ("CUSTOMER", answer), categories=("REPAIR",))
@@ -383,7 +484,9 @@ def test_later_photo_keeps_accepted_repair_without_repeating_old_readings():
     assert result.reply.content.endswith(SCHEDULE_REPEAT_REPLY)
 
 
-@pytest.mark.parametrize("text", ["집이 좀 추워요", "방이 너무 추운데요?", "실내가 추워요"])
+@pytest.mark.parametrize(
+    "text", ["집이 좀 추워요", "방이 너무 추운데요?", "실내가 추워요", "안녕하세요, 방이 추워요"]
+)
 def test_cold_room_is_not_a_confirmed_heating_failure(text):
     req = chat(("AI", GREETING), ("CUSTOMER", text), categories=("REPAIR",))
     req.fields = []
@@ -499,3 +602,61 @@ def test_schedule_reply_is_not_repeated_word_for_word(previous, answer):
     result = run(req, FakeProvider(work_category="REPAIR"))
     assert result.nextAction.action == "CHECK_SCHEDULE"
     assert result.reply.content == SCHEDULE_REPEAT_REPLY
+
+
+def _spring_ask_counts(results):
+    """Spring처럼 적용된 질문 판단의 대상 항목을 세고 최초 질문 하나를 뺀다."""
+    counts = {}
+    for result in results:
+        if result.nextAction.action in {"ASK_MORE_INFO", "REQUEST_IMAGE"}:
+            for key in result.nextAction.targetFieldKeys:
+                counts[key] = counts.get(key, 0) + 1
+    return {key: sent - 1 for key, sent in counts.items()}
+
+
+def test_same_photo_alone_again_and_again_reaches_the_question_limit():
+    """QA: 같은 보일러 사진만 계속 보내면 같은 질문을 끝없이 되풀이했다."""
+    turns = [("AI", GREETING)]
+    results = []
+    for photo_id in range(1, 7):
+        turns.append(("CUSTOMER", ""))
+        message_id = 100 + len(turns) - 1
+        photos = [
+            Photo(photoId=n, messageId=100 + 2 * n - 1, imageUrl="https://example.org/photo")
+            for n in range(1, photo_id + 1)
+        ]
+        req = chat(
+            *turns,
+            ask_counts=_spring_ask_counts(results),
+            categories=("REPAIR",),
+            photos=photos,
+        )
+        req.fields = []
+        req.processedPhotoIds = list(range(1, photo_id))
+        assert req.photos[-1].messageId == message_id
+        result = run(req, FakeProvider(work_category=None))
+        results.append(result)
+        if result.nextAction.action != "ASK_MORE_INFO":
+            break
+        turns.append(("AI", result.reply.content))
+    questions = [r.reply.content.rsplit("\n\n", 1)[-1] for r in results]
+    assert results[-1].nextAction.action == "ESCALATE_TO_OWNER"
+    assert len(results) <= 5
+    # 같은 질문을 그대로 되풀이하는 것은 한 번까지만이다.
+    assert all(a != b for a, b in zip(questions, questions[2:], strict=False))
+
+
+def test_photo_alone_after_a_question_still_repeats_it_once():
+    req = chat(
+        ("AI", GREETING),
+        ("CUSTOMER", "보일러가 이상해요"),
+        ("AI", "난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?"),
+        ("CUSTOMER", ""),
+        categories=("REPAIR",),
+        ask_counts={"symptom": 0},
+        photos=[Photo(photoId=56, messageId=103, imageUrl="https://example.org/photo")],
+    )
+    req.fields = []
+    result = run(req, FakeProvider(work_category=None))
+    assert result.nextAction.targetFieldKeys == []
+    assert result.reply.content.endswith("어떤 부분이 작동하지 않는지 알려주실 수 있을까요?")

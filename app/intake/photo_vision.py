@@ -105,10 +105,12 @@ def fetch_photo(url: str, bucket: str, region: str, remaining: Callable[[], floa
 def decode_photo(data: bytes) -> Image.Image | None:
     try:
         with Image.open(BytesIO(data)) as original:
-            if (
-                original.format not in {"JPEG", "PNG"}
-                or original.width * original.height > MAX_PIXELS
-            ):
+            if original.format not in {"JPEG", "PNG"}:
+                raise BusinessException(ErrorCode.INVALID_INPUT)
+            # 12/16: 아이폰 4800만 화소 JPEG가 화소 한도에 걸려 그 턴 분석 전체가 실패했다.
+            # JPEG는 줄여서 읽을 수 있으니(최대 1/8) 줄여 읽은 크기로 한도를 본다. PNG는 그대로.
+            original.draft(None, (2048, 2048))
+            if original.width * original.height > MAX_PIXELS:
                 raise BusinessException(ErrorCode.INVALID_INPUT)
             # 방향 보정은 복사본을 만든다. 32MP 원본 두 장이 동시에 남지 않도록 먼저 줄인다.
             original.thumbnail((2048, 2048))

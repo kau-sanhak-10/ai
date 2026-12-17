@@ -290,6 +290,45 @@ def test_field_evidence_does_not_imply_whole_photo_is_processed():
         ("온수가 안 나오는지 모르겠어요", False),
         ("온수 불작동 아님, 난방 불작동", True),
         ("온수 불작동인지 모르겠지만 난방은 안 돼요", True),
+        # 12/16 QA: 너무 더운 것도 증상
+        ("방이 너무 더워요", True),
+        ("방이 좀 더워요", True),
+        ("바닥이 너무 뜨거워요", True),
+        ("온수가 너무 뜨거워요", True),
+        ("난방이 안 꺼져요", True),
+        ("온도가 안 내려가요", True),
+        ("온도 조절이 안 돼요", True),
+        ("방이 덥지 않아요", False),
+        ("방이 덥진 않아요", False),
+        ("방이 더운 건 아니에요", False),
+        ("방이 더운지 모르겠어요", False),
+        ("날씨가 더워요", False),
+        # 12/17 QA: 증상을 말했는데 다시 물었던 표현. 고객 말과 그 요약 모두.
+        ("온수가 안 뜨거워요", True),
+        ("온수가 안 따뜻해요", True),
+        ("샤워하다가 갑자기 찬물이 나와요", True),
+        ("샤워하다가 갑자기 찬물이 나옴", True),
+        ("온수 틀면 처음엔 뜨겁다가 금방 차가워져요", True),
+        ("작은방 바닥만 차가움", True),
+        ("보일러에서 우웅 하는 소리가 계속 나요", True),
+        ("우웅하는 소리", True),
+        ("보일러가 켜졌다 꺼졌다를 계속 반복해요", True),
+        ("보일러가 켜졌다 꺼졌다를 계속 반복", True),
+        ("배관이 얼어서 보일러가 안 돌아가요", True),
+        ("연통 주변이 까맣게 그을려 있음", True),
+        ("온수가 안 뜨거운 건 아니에요", False),
+        ("온수가 안 뜨거운지 모르겠어요", False),
+        ("찬물은 안 나와요", False),
+        ("소리는 안 나요", False),
+        ("소리가 나는 건 아니에요", False),
+        ("보일러 소리", False),
+        ("보일러에서 이상한 소리가 나요", True),
+        ("윙윙거리는 소리가 나요", True),
+        ("보일러에서 소리가 나요?", False),
+        ("보일러에서 소리가 났어요", False),
+        ("보일러를 꺼 뒀어요", False),
+        ("배관이 얼었는지 모르겠어요", False),
+        ("보일러가 켜졌다 꺼졌다 하는 건 아니에요", False),
     ],
 )
 def test_symptom_needs_a_target_and_observed_state(value, specific):
@@ -540,3 +579,22 @@ def test_failed_photo_batch_can_be_retried_without_cached_partial_ids():
     result = run(req, retry)
     assert result.analyzedPhotoIds == [56, 57]
     assert retry.image_calls == 2
+
+
+def test_too_hot_room_is_taken_as_symptom_and_moves_on_to_work_type():
+    """QA: '방이 너무 더워요'로 시작하면 증상만 되묻다 작업 유형 없이 사장님 확인으로 넘어갔다."""
+    req = payload(
+        messages=[
+            {
+                "messageId": 900,
+                "sender": "CUSTOMER",
+                "content": "방이 너무 더워요",
+                "createdAt": "2026-12-16T10:00:00+09:00",
+            }
+        ]
+    )
+    fact = {**symptom(), "value": "방이 너무 더워요", "observedText": "방이 너무 더워요"}
+    result = run(req, FakeProvider(text_facts=[fact], work_category=None))
+    assert result.facts[0].status == "CONFIRMED"
+    assert result.nextAction.action == "ASK_MORE_INFO"
+    assert result.nextAction.targetFieldKeys == ["work_category"]

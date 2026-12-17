@@ -19,6 +19,7 @@ from app.intake.contracts import (
     Safety,
     Understanding,
 )
+from app.intake.graph import build_workflow
 from app.intake.providers import ExtractedValue, ModelOutput
 from app.intake.symptom_rules import reports_possible_gas_leak
 from app.main import create_app
@@ -79,37 +80,75 @@ def test_deadline_is_shared_by_text_and_all_photos(monkeypatch):
     assert provider.cancelled_photos == [57]
 
 
-def test_sdk_timeout_stops_waiting_and_closes_client_after_worker_finishes(monkeypatch):
+def test_api_timeout_before_sdk_start_does_not_require_client_cleanup(monkeypatch):
     monkeypatch.setenv("INTERNAL_KEY", "unit-test")
     monkeypatch.setenv("BEDROCK_MODEL_ID", "unit-test-model")
     monkeypatch.setenv("INTAKE_TIMEOUT_SECONDS", "0.1")
     get_settings.cache_clear()
+    client = sdk_client()
+
+    def slow_build(*args, **kwargs):
+        # 그래프 준비 중 전체 예산이 끝나는 CI 상황을 명시적으로 재현한다.
+        time.sleep(0.15)
+        return build_workflow(*args, **kwargs)
+
+    with (
+        patch("boto3.session.Session", return_value=sdk_session(client)),
+        patch("app.api.inquiries.build_workflow", side_effect=slow_build),
+    ):
+        response = TestClient(create_app()).post(
+            "/internal/v1/inquiries/analyze",
+            json=payload().model_dump(mode="json"),
+            headers={"X-Internal-Key": "unit-test"},
+        )
+    assert response.status_code == 504
+    assert response.json()["code"] == "AI_MODEL_TIMEOUT"
+    assert response.json()["result"] is None
+    client.converse.assert_not_called()
+    client.close.assert_not_called()
+
+
+def test_sdk_timeout_stops_waiting_and_closes_client_after_worker_finishes():
     release = threading.Event()
     closed = threading.Event()
     client = sdk_client()
 
-    def slow_converse(**kwargs):
-        release.wait(3)
-        return bedrock_response(ModelOutput())
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        converse_started = asyncio.Event()
 
-    client.converse.side_effect = slow_converse
+        def slow_converse(**kwargs):
+            loop.call_soon_threadsafe(converse_started.set)
+            release.wait(5)
+            return bedrock_response(ModelOutput())
+
+        client.converse.side_effect = slow_converse
+        provider = BedrockExtractionProvider("unit-test-model")
+        task = asyncio.create_task(
+            provider._aparse("extract", [{"type": "input_text", "text": "hi"}])
+        )
+        try:
+            # SDK 진입을 확인한 뒤 대기 취소를 검사해 스케줄링 속도에 의존하지 않는다.
+            await asyncio.wait_for(converse_started.wait(), timeout=5)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(task, timeout=0.1)
+            assert task.cancelled()
+            client.converse.assert_called_once()
+            assert not closed.is_set()
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     client.close.side_effect = lambda *_: closed.set()
-    started = time.monotonic()
     try:
         with patch("boto3.session.Session", return_value=sdk_session(client)):
-            response = TestClient(create_app()).post(
-                "/internal/v1/inquiries/analyze",
-                json=payload().model_dump(mode="json"),
-                headers={"X-Internal-Key": "unit-test"},
-            )
-        assert response.status_code == 504
-        assert response.json()["code"] == "AI_MODEL_TIMEOUT"
-        assert time.monotonic() - started < 1
-        assert client.converse.call_count == 1
-        assert not closed.is_set()
+            asyncio.run(exercise())
     finally:
         release.set()
-        assert closed.wait(2)
+        # 정리 실패로 앞선 검증 실패를 가리지 않도록 대기와 검증을 분리한다.
+        closed.wait(2)
+    assert closed.is_set()
     client.close.assert_called_once()
 
 

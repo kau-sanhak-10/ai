@@ -9,6 +9,7 @@ from app.intake.contracts import ExistingField, PhotoGuidance, Understanding
 from app.intake.graph import (
     AUTO_BOOKING_OFF_REPLY,
     OWNER_CHECK_REPLY,
+    OWNER_INTAKE_GUIDANCE,
     WORK_ESCALATION_REPLY,
     build_workflow,
 )
@@ -24,7 +25,8 @@ def test_symptom_replies_follow_saved_question_counts_until_handoff():
             "보일러가 고장 났어요. 수리받고 싶어요",
             {},
             "ASK_MORE_INFO",
-            "난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?",
+            "난방, 온수, 전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?\n"
+            "가능하시다면 보일러 본체(모델명 스티커)와 조절기 사진도 함께 보내주세요.",
         ),
         (
             "구체적인 증상은 잘 모르겠어요",
@@ -64,8 +66,71 @@ def test_other_field_counts_do_not_change_initial_symptom_question(count):
     result = run(payload(ask_counts={"model": count}), FakeProvider())
     assert result.nextAction.targetFieldKeys == ["symptom"]
     assert result.reply.content == (
-        "난방·온수·전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?"
+        "난방, 온수, 전원 중 어떤 부분이 작동하지 않는지 알려주실 수 있을까요?\n"
+        "가능하시다면 보일러 본체(모델명 스티커)와 조절기 사진도 함께 보내주세요."
     )
+
+
+def test_work_category_replies_follow_saved_counts_until_handoff():
+    db = SimulatedSpring(
+        fields={
+            "symptom": ExistingField(
+                fieldKey="symptom", value="난방이 안 돼요", source="CUSTOMER", status="CONFIRMED"
+            )
+        }
+    )
+    cases = [
+        (
+            "난방이 안 돼요",
+            {},
+            "ASK_MORE_INFO",
+            "어떤 작업을 원하시는지 알려주실 수 있을까요? (점검, 수리, 교체 등) "
+            "교체라면 부품 교체인지 보일러 본체 전체 교체인지도 알려주세요.",
+        ),
+        (
+            "온수도 안 돼요",
+            {"work_category": 0},
+            "ASK_MORE_INFO",
+            "어렵게 생각 안 하셔도 돼요. 고장 난 걸 고치고 싶으신지, "
+            "이상이 없는지 봐 주길 원하시는지만 알려 주세요.",
+        ),
+        (
+            "난방도 계속 안 돼요",
+            {"work_category": 1},
+            "ASK_MORE_INFO",
+            "가까운 걸 골라 주세요: 고장 수리 / 상태 점검 / 보일러 교체",
+        ),
+        (
+            "여전히 난방이 안 돼요",
+            {"work_category": 2},
+            "ESCALATE_TO_OWNER",
+            WORK_ESCALATION_REPLY,
+        ),
+    ]
+    for content, counts, action, reply in cases:
+        db.add_customer_message(content)
+        req = db.make_request()
+        assert req.askCounts == counts
+        result = run(req, FakeProvider(work_category=None))
+        assert result.nextAction.action == action
+        assert result.nextAction.targetFieldKeys == (
+            ["work_category"] if action == "ASK_MORE_INFO" else []
+        )
+        assert result.reply.content == reply
+        assert db.apply_result(result) == "APPLIED"
+    assert db.ask_counts == {"work_category": 2}
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_other_field_counts_do_not_change_initial_work_category_question(count):
+    initial = run(payload(), FakeProvider(text_facts=[symptom()], work_category=None))
+    result = run(
+        payload(ask_counts={"symptom": count, "model": count}),
+        FakeProvider(text_facts=[symptom()], work_category=None),
+    )
+    assert initial.nextAction.targetFieldKeys == ["work_category"]
+    assert result.nextAction.targetFieldKeys == initial.nextAction.targetFieldKeys
+    assert result.reply.content == initial.reply.content
 
 
 @pytest.mark.parametrize("reason", ["auto_booking_off", "work_category", "manufacturer"])
@@ -87,22 +152,28 @@ def test_non_symptom_handoffs_explain_what_happens_next(reason):
     assert (
         result.reply.content
         == {
-            "auto_booking_off": AUTO_BOOKING_OFF_REPLY,
+            "auto_booking_off": f"{AUTO_BOOKING_OFF_REPLY}\n\n{OWNER_INTAKE_GUIDANCE}",
             "work_category": WORK_ESCALATION_REPLY,
             "manufacturer": OWNER_CHECK_REPLY,
         }[reason]
     )
 
 
+@pytest.mark.parametrize("automatic", [False, True])
 @pytest.mark.parametrize("safety", [False, True])
-def test_safety_or_direct_request_keeps_priority_over_symptom_handoff(safety):
+def test_safety_or_direct_request_keeps_priority_over_symptom_handoff(safety, automatic):
     req = payload(ask_counts={"symptom": 2})
+    req.business.autoBookingEnabled = automatic
     if not safety:
         req.messages[0].content = "사장님과 직접 이야기하고 싶어요"
     result = run(req, FakeProvider(safety=safety))
     assert result.nextAction.action == "ESCALATE_TO_OWNER"
     assert result.nextAction.ruleReason == ("SAFETY" if safety else "DONE")
-    assert result.reply.content == OWNER_CHECK_REPLY
+    assert (OWNER_INTAKE_GUIDANCE in result.reply.content) == (not automatic and not safety)
+    expected = OWNER_CHECK_REPLY
+    if not automatic and not safety:
+        expected += f"\n\n{OWNER_INTAKE_GUIDANCE}"
+    assert result.reply.content == expected
 
 
 @pytest.mark.parametrize("field", ["symptom", "work_category"])
