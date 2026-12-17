@@ -87,6 +87,7 @@ from app.intake.symptom_rules import (
     symptoms_contradict,
 )
 from app.intake.unclear_rules import (
+    HEATING_PHOTO_REQUEST,
     HEATING_QUESTION,
     PHOTO_HELP,
     PHOTO_QUESTION,
@@ -1248,9 +1249,20 @@ def build_workflow(
             )
         return ""
 
+    def heating_question_reply(state: IntakeState, content: str) -> str:
+        if not is_heating_question(content):
+            return content
+        # 프론트는 고객 메시지가 1개일 때만 사진을 안내하므로 나머지는 AI가 보완한다.
+        customer_message_count = sum(
+            message.sender == "CUSTOMER" for message in state["request"].messages
+        )
+        question = content.strip().removesuffix(HEATING_PHOTO_REQUEST).rstrip()
+        return f"{question}\n{HEATING_PHOTO_REQUEST}" if customer_message_count != 1 else question
+
     def with_context_reply(state: IntakeState, content: str) -> str:
         if state["nextAction"].ruleReason == "SAFETY" or state.get("unsupportedService"):
             return content
+        content = heating_question_reply(state, content)
         if not state["request"].business.autoBookingEnabled and state["nextAction"].action in {
             "COMPLETE",
             "ESCALATE_TO_OWNER",
@@ -1282,7 +1294,11 @@ def build_workflow(
                 resume = "보일러를 쓰시면서 어떤 점이 불편하셨어요?"
             return {
                 "stage": "SUMMARY",
-                "reply": Reply(content=f"{help_reply}\n\n{resume}" if resume else help_reply),
+                "reply": Reply(
+                    content=heating_question_reply(
+                        state, f"{help_reply}\n\n{resume}" if resume else help_reply
+                    )
+                ),
                 "interpretations": [],
             }
         target = action.targetFieldKeys[0] if action.targetFieldKeys else None

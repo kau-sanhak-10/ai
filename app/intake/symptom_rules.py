@@ -162,6 +162,7 @@ def heating_complaint(value: str) -> bool:
     compact = re.sub(r"\s+", "", GREETING.sub("", value.strip())).rstrip(".!?。！？")
     return bool(
         re.fullmatch(
+            r"(?:좀|조금|너무|계속|많이)?"
             r"(?:집안?|방안?|거실|실내)(?:이|가|은|는)?(?:좀|조금|너무|계속|많이)?"
             r"(?:추워요?|춥네요|추운데요?|추워졌어요|춥습니다|춥다)|"
             r"(?:(?:방|실내|방바닥|바닥|난방)(?:이|가|은|는)?(?:잘|전혀|제대로)?"
