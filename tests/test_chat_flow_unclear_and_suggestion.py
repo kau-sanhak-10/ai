@@ -14,6 +14,7 @@ from app.intake.graph import (
 )
 from app.intake.unclear_rules import (
     GENERAL_REASK,
+    HEATING_PHOTO_REQUEST,
     UNCLEAR_ESCALATION_REPLY,
     UNCLEAR_REPLY_PREFIX,
     is_unclear_reply,
@@ -323,7 +324,8 @@ def test_greeting_does_not_spend_symptom_question_or_skip_heating(answer):
         turns.append(("AI", result.reply.content))
     assert results[0].reply.content.startswith("안녕하세요")
     assert results[0].nextAction.targetFieldKeys == []
-    assert results[1].reply.content == HEATING_QUESTION
+    assert results[1].reply.content == f"{HEATING_QUESTION}\n{HEATING_PHOTO_REQUEST}"
+    assert results[1].reply.content.count(HEATING_PHOTO_REQUEST) == 1
     assert result.nextAction.targetFieldKeys == ["work_category"]
     assert (result.facts[0].value == "난방 및 온수 안 됨") == (answer == "둘 다요")
 

@@ -1252,13 +1252,12 @@ def build_workflow(
     def heating_question_reply(state: IntakeState, content: str) -> str:
         if not is_heating_question(content):
             return content
-        # 정상 대화의 사진 안내는 프론트가 맡고, 무관한 답변 뒤의 누락만 보완한다.
-        after_off_topic = state["nextAction"].reason == OFF_TOPIC_REASON or any(
-            message.sender == "AI" and strip_cost_reply(message.content).startswith(OFF_TOPIC_REPLY)
-            for message in state["request"].messages
+        # 프론트는 고객 메시지가 1개일 때만 사진을 안내하므로 나머지는 AI가 보완한다.
+        customer_message_count = sum(
+            message.sender == "CUSTOMER" for message in state["request"].messages
         )
         question = content.strip().removesuffix(HEATING_PHOTO_REQUEST).rstrip()
-        return f"{question}\n{HEATING_PHOTO_REQUEST}" if after_off_topic else question
+        return f"{question}\n{HEATING_PHOTO_REQUEST}" if customer_message_count != 1 else question
 
     def with_context_reply(state: IntakeState, content: str) -> str:
         if state["nextAction"].ruleReason == "SAFETY" or state.get("unsupportedService"):

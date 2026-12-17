@@ -1,4 +1,4 @@
-"""C-07: 정상 대화의 사진 안내 중복을 막고 무관한 답변 뒤의 안내만 보완한다."""
+"""C-05·C-07: 고객 메시지 수에 따라 프론트 사진 안내의 중복과 누락을 막는다."""
 
 import pytest
 
@@ -25,26 +25,29 @@ STORED_QUESTIONS = [
 
 
 @pytest.mark.parametrize(
-    "history",
+    ("history", "photo_count"),
     [
-        [("AI", GREETING)],
-        [
-            ("AI", GREETING),
-            ("CUSTOMER", "안녕하세요"),
-            ("AI", "안녕하세요! 보일러를 쓰시면서 어떤 점이 불편하셨어요?"),
-        ],
-        [("CUSTOMER", OFF_TOPIC_REPLY), ("AI", GREETING)],
+        ([("AI", GREETING)], 0),
+        (
+            [
+                ("AI", GREETING),
+                ("CUSTOMER", "안녕하세요"),
+                ("AI", "안녕하세요! 보일러를 쓰시면서 어떤 점이 불편하셨어요?"),
+            ],
+            1,
+        ),
+        ([("CUSTOMER", OFF_TOPIC_REPLY), ("AI", GREETING)], 1),
     ],
 )
 @pytest.mark.parametrize("text", ["방이 좀 추워요", "너무 집이 추워요", "집이 너무 추워요"])
-def test_normal_heating_question_does_not_duplicate_frontend_photo_notice(history, text):
+def test_heating_question_complements_frontend_photo_notice(history, photo_count, text):
     req = chat(*history, ("CUSTOMER", text))
     req.fields = []
     result = run(req, FakeProvider(work_category=None))
     assert result.nextAction.action == "ASK_MORE_INFO"
     assert result.nextAction.targetFieldKeys == ["symptom"]
-    assert result.reply.content == LEGACY_QUESTION
-    assert PHOTO_REQUEST not in result.reply.content
+    assert result.reply.content == (EXPECTED_QUESTION if photo_count else LEGACY_QUESTION)
+    assert result.reply.content.count(PHOTO_REQUEST) == photo_count
 
 
 @pytest.mark.parametrize("text", ["방이 좀 추워요", "너무 집이 추워요", "집이 너무 추워요"])
@@ -118,8 +121,9 @@ def test_heating_answer_without_photos_advances_to_work_question(previous, answe
 
 @pytest.mark.parametrize("previous", STORED_QUESTIONS)
 @pytest.mark.parametrize("text", ["똥", "엥", "비용 얼마들어요?", "사진이 없는데 괜찮을까요?"])
-def test_photo_notice_is_limited_to_off_topic_heating_conversations(previous, text):
-    req = chat(("AI", previous), ("CUSTOMER", text), ask_counts={"symptom": 0})
+@pytest.mark.parametrize("history", [[], [("CUSTOMER", "방이 좀 추워요")]])
+def test_heating_followup_photo_notice_depends_on_customer_message_count(previous, text, history):
+    req = chat(*history, ("AI", previous), ("CUSTOMER", text), ask_counts={"symptom": 0})
     req.fields = []
     provider = (
         OffTopicProvider(evidence_for(req), work_category=None)
@@ -129,10 +133,10 @@ def test_photo_notice_is_limited_to_off_topic_heating_conversations(previous, te
     result = run(req, provider)
     assert result.nextAction.targetFieldKeys == []
     assert result.nextAction.action in {"ASK_MORE_INFO", "ANSWER_SIDE_QUESTION"}
-    after_off_topic = text == "똥" or OFF_TOPIC_REPLY in previous
-    question = EXPECTED_QUESTION if after_off_topic else LEGACY_QUESTION
+    photo_count = int(bool(history))
+    question = EXPECTED_QUESTION if photo_count else LEGACY_QUESTION
     assert result.reply.content.endswith(question)
-    assert result.reply.content.count(PHOTO_REQUEST) == int(after_off_topic)
+    assert result.reply.content.count(PHOTO_REQUEST) == photo_count
     if text == "똥":
         assert result.reply.content == f"{OFF_TOPIC_REPLY}\n\n{question}"
     elif text == "엥":
