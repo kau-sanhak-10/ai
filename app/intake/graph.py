@@ -90,6 +90,7 @@ from app.intake.unclear_rules import (
     HEATING_QUESTION,
     PHOTO_HELP,
     PHOTO_QUESTION,
+    QUIT_REPLY,
     UNCLEAR_ESCALATION_REPLY,
     UNCLEAR_REPLY_PREFIX,
     follows_unclear_reask,
@@ -98,6 +99,7 @@ from app.intake.unclear_rules import (
     is_unclear_reply,
     latest_customer_and_previous_reply,
     reask_question,
+    schedule_note,
 )
 from app.intake.work_category_rules import (
     INSPECTION_REPAIR_QUESTION,
@@ -117,6 +119,7 @@ from app.intake.work_category_rules import (
     is_repair_suggestion,
     is_work_category_question,
     normalize_work_category,
+    requests_non_repair_work,
     visit_purpose_followup,
 )
 
@@ -129,6 +132,12 @@ WORK_OWNER_CHECK_REASON = "방문 또는 점검·수리 요청의 작업 판단�
 AUTO_BOOKING_OFF_REASON = "업체의 자동 예약이 비활성화되어 사장님 확인 필요"
 
 # 사장님 확인으로 넘길 때 고객에게 다음에 무슨 일이 일어나는지 알려 준다.
+# 12/17 QA: 교체·설치·이전 설치·배관 청소처럼 고장이 아닌 요청에 고장 증상을 묻지 않는다.
+NON_REPAIR_WORK_REASON = "고장 수리가 아닌 작업 요청은 사장님 확인 필요"
+NON_REPAIR_WORK_REPLY = (
+    "교체나 설치처럼 고장 수리가 아닌 작업은 사장님이 직접 확인하고 안내해 드려요. "
+    "지금까지 말씀하신 내용은 저장됐고, 사장님이 보고 연락드릴 거예요."
+)
 WORK_ESCALATION_REPLY = (
     "작업 종류는 사장님이 확인해서 정해 드릴게요. "
     "지금까지 말씀하신 내용은 저장됐고, 사장님이 보고 연락드릴 거예요."
@@ -148,10 +157,14 @@ SCHEDULE_REPEAT_REPLY = (
     "방문 시간은 채팅으로 정하지 않아요. 오른쪽 위 '접수' 버튼에서 연락처와 주소를 남기시면 "
     "비어 있는 시간 중에서 고를 수 있어요. 접수 내용을 바꾸고 싶으시면 말씀해 주세요."
 )
+SCHEDULE_PROCEED_REPLY = "오른쪽 위 ‘접수’를 눌러 진행해 주세요."
+# 12/17 QA: 일정 안내 뒤 고객이 증상·오류코드를 더 말하면 받았다고 알려 준다.
+SCHEDULE_UPDATED_REPLY = f"말씀하신 내용을 접수 정보에 반영했어요. {SCHEDULE_PROCEED_REPLY}"
 # 이미 일정 안내를 했으면 같은 문장을 되풀이하지 않는다 (예전 문장 포함)
 _SCHEDULE_REPLIES = (
     SCHEDULE_READY_REPLY,
     SCHEDULE_REPEAT_REPLY,
+    SCHEDULE_PROCEED_REPLY,
     "접수된 정보를 바탕으로 방문 가능한 시간을 확인해 주세요.",
 )
 OWNER_CHECK_REPLY = "이 부분은 사장님 확인이 필요해서 전달해 두었어요. 확인되면 안내해 드릴게요."
@@ -180,6 +193,7 @@ class IntakeState(TypedDict, total=False):
     workCategory: CategoryDecision
     workCategoryFollowup: WorkCategoryFollowup | None
     helpReply: str | None
+    scheduleNote: str | None
     safety: Safety
     facts: list[Fact]
     conflicts: list[Conflict]
@@ -292,6 +306,17 @@ def guide_interpretation(guide: Guide) -> Interpretation:
                 f"{r.sourceFile} p.{r.printedPage or r.pdfPage}" for r in guide.references
             ),
         },
+    )
+
+
+def _updated_by(state: IntakeState, message: Message) -> bool:
+    """이번 고객 말에서 저장된 값과 다른 확인된 값을 새로 얻었는지."""
+    saved = {f.fieldKey: f.value for f in state["request"].fields}
+    return any(
+        fact.status == "CONFIRMED"
+        and fact.evidence.messageId == message.messageId
+        and fact.value != saved.get(fact.fieldKey)
+        for fact in state.get("facts", [])
     )
 
 
@@ -453,6 +478,14 @@ def build_workflow(
             "workCategory": category,
             "workCategoryFollowup": followup,
             "helpReply": help_reply,
+            "scheduleNote": schedule_note(latest.content)
+            if previous is not None
+            and previous.content.endswith(_SCHEDULE_REPLIES)
+            and not help_reply
+            and not unsupported
+            and not gas_report
+            and intent not in {"ASK_OWNER", "CALLBACK"}
+            else None,
             "safety": Safety(
                 flag=state["request"].safetyFlag or raw.safety.flag or gas_report,
                 reasons=safety_reasons,
@@ -860,7 +893,11 @@ def build_workflow(
                     reason="접수 안내 후 이전 질문 유지",
                 ),
             }
-        if state.get("offTopic") and not state.get("costQuestion"):
+        if (
+            state.get("offTopic")
+            and not state.get("costQuestion")
+            and not state.get("scheduleNote")
+        ):
             return {
                 "stage": "DECIDE",
                 "nextAction": NextAction(
@@ -968,6 +1005,24 @@ def build_workflow(
         )
         reference_conflicts = sorted(conflicted - set(blocking_conflicts))
         target = blocking_conflicts[0] if blocking_conflicts else None
+        latest_text = next(
+            (m.content for m in reversed(req.messages) if m.sender == "CUSTOMER"), ""
+        )
+        if (
+            target is None
+            and "symptom" in missing
+            and category.status != "CONFIRMED"
+            and requests_non_repair_work(latest_text)
+        ):
+            return {
+                "stage": "DECIDE",
+                "nextAction": NextAction(
+                    action="COMPLETE",
+                    ruleReason="DONE",
+                    targetFieldKeys=[],
+                    reason=NON_REPAIR_WORK_REASON,
+                ),
+            }
         if target is None and missing:
             target = missing[0]
         # 필수 증상이 충분한지 확인한 뒤, 참고정보 충돌은 남은 질문 횟수 안에서만 묻는다.
@@ -1161,6 +1216,7 @@ def build_workflow(
             if owner_reply.rsplit("\n\n", 1)[-1].strip() in {
                 OWNER_CHECK_REPLY,
                 WORK_ESCALATION_REPLY,
+                NON_REPAIR_WORK_REPLY,
                 AUTO_BOOKING_OFF_REPLY,
                 UNCLEAR_ESCALATION_REPLY,
                 "지금은 증상을 확인하기 어려워 사장님 확인이 필요해요. "
@@ -1212,8 +1268,10 @@ def build_workflow(
         if action.action == "ANSWER_SIDE_QUESTION" and (help_reply := state.get("helpReply")):
             _, previous = latest_customer_and_previous_reply(state["request"].messages)
             last = previous.content if previous and previous.sender == "AI" else ""
-            if last.endswith(_SCHEDULE_REPLIES):
-                resume = "오른쪽 위 ‘접수’를 눌러 진행해 주세요."
+            if help_reply == QUIT_REPLY:
+                resume = ""
+            elif last.endswith(_SCHEDULE_REPLIES):
+                resume = SCHEDULE_PROCEED_REPLY
             elif is_repair_suggestion(last) or is_inspection_suggestion(last):
                 resume = reask_question(previous)
             elif is_heating_question(last):
@@ -1224,7 +1282,7 @@ def build_workflow(
                 resume = "보일러를 쓰시면서 어떤 점이 불편하셨어요?"
             return {
                 "stage": "SUMMARY",
-                "reply": Reply(content=f"{help_reply}\n\n{resume}"),
+                "reply": Reply(content=f"{help_reply}\n\n{resume}" if resume else help_reply),
                 "interpretations": [],
             }
         target = action.targetFieldKeys[0] if action.targetFieldKeys else None
@@ -1334,14 +1392,27 @@ def build_workflow(
         elif action.action == "REQUEST_IMAGE":
             content = "확인 가능한 제품 라벨이나 오류 표시창 사진을 첨부해 주실 수 있을까요?"
         elif action.action == "CHECK_SCHEDULE":
-            _, previous = latest_customer_and_previous_reply(state["request"].messages)
-            content = (
-                SCHEDULE_REPEAT_REPLY
-                if previous is not None and previous.content.endswith(_SCHEDULE_REPLIES)
-                else SCHEDULE_READY_REPLY
-            )
+            latest, previous = latest_customer_and_previous_reply(state["request"].messages)
+            if previous is None or not previous.content.endswith(_SCHEDULE_REPLIES):
+                content = SCHEDULE_READY_REPLY
+            elif note := state.get("scheduleNote"):
+                # 연락처와 함께 새 증상·오류코드를 말하면 반영했다는 말도 함께 한다.
+                tail = (
+                    SCHEDULE_UPDATED_REPLY
+                    if latest is not None and _updated_by(state, latest)
+                    else SCHEDULE_PROCEED_REPLY
+                )
+                content = f"{note}\n\n{tail}"
+            elif latest is not None and _updated_by(state, latest):
+                content = SCHEDULE_UPDATED_REPLY
+            else:
+                content = SCHEDULE_REPEAT_REPLY
         elif action.action == "COMPLETE":
-            content = WORK_ESCALATION_REPLY
+            content = (
+                NON_REPAIR_WORK_REPLY
+                if action.reason == NON_REPAIR_WORK_REASON
+                else WORK_ESCALATION_REPLY
+            )
         elif action.action == "ESCALATE_TO_OWNER":
             if GAS_LEAK_REASON in state["safety"].reasons:
                 content = (
